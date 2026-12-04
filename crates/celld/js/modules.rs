@@ -24,6 +24,7 @@ static_source!(NODE_OS_SOURCE, "node_os.js");
 static_source!(NODE_NET_SOURCE, "node_net.js");
 static_source!(NODE_DNS_SOURCE, "node_dns.js");
 static_source!(NODE_URL_SOURCE, "node_url.js");
+static_source!(NODE_PROCESS_SOURCE, "node_process.js");
 static_source!(NODE_PATH_SOURCE, "node_path.js");
 static_source!(NODE_BUFFER_SOURCE, "node_buffer.js");
 static_source!(NODE_CRYPTO_SOURCE, "node_crypto.js");
@@ -53,6 +54,7 @@ static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
     ("node_net.js", &NODE_NET_SOURCE),
     ("node_dns.js", &NODE_DNS_SOURCE),
     ("node_url.js", &NODE_URL_SOURCE),
+    ("node_process.js", &NODE_PROCESS_SOURCE),
     ("node_path.js", &NODE_PATH_SOURCE),
     ("node_buffer.js", &NODE_BUFFER_SOURCE),
     ("node_crypto.js", &NODE_CRYPTO_SOURCE),
@@ -415,6 +417,12 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["url", "node:url"],
         global: "__urlModule",
         source: &NODE_URL_SOURCE,
+    },
+    // Homeflare patch: node:process is the global process.
+    LazyModule {
+        specs: &["process", "node:process"],
+        global: "__processModule",
+        source: &NODE_PROCESS_SOURCE,
     },
     LazyModule {
         specs: &["path", "node:path", "path/posix", "node:path/posix"],

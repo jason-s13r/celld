@@ -160,6 +160,7 @@ execution.
   `domainToUnicode`, `fileURLToPath`, `pathToFileURL`, `urlToHttpOptions` and
   `format`. The legacy `parse`, `resolve` and `resolveObject` are not
   implemented (Homeflare patch).
+- `node:process` is the global `process` object (Homeflare patch).
 - `node:fs` provides `access`, `mkdir`, `realpath`, `stat`, `lstat`, and
   `readFile`. It exposes an empty, request-local `/tmp` and a read-only
   `/bundle` that contains the Worker modules.
