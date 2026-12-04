@@ -311,3 +311,16 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
     }
 }
+
+/// What this build adds to upstream celld (Homeflare patches), as printed by
+/// `celld --version` on its `homeflare:` line. Platforms deploying through
+/// celld read it to know which config keys it accepts.
+pub const HOMEFLARE_FEATURES: &[&str] = &[
+    "node-net",
+    "node-dns",
+    "node-url",
+    "node-process",
+    "response-clone-stream",
+    "media",
+    "version-metadata",
+];

@@ -3548,8 +3548,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             } else {
                 ""
             };
-            celld::cli_output::Output::new(celld::cli_output::Format::Text)
-                .line(format_args!("celld {}{profile}", env!("CARGO_PKG_VERSION")))?;
+            // The second line lists what this build adds to upstream celld
+            // (Homeflare patch), so a platform deploying through it knows
+            // which config it accepts.
+            celld::cli_output::Output::new(celld::cli_output::Format::Text).line(format_args!(
+                "celld {}{profile}\nhomeflare: {}",
+                env!("CARGO_PKG_VERSION"),
+                celld::HOMEFLARE_FEATURES.join(" ")
+            ))?;
             return Ok(());
         }
         Action::Diagnose {
@@ -4054,6 +4060,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         .map(str::to_string)
                         .collect(),
                     media_bindings: Vec::new(),
+                    version_metadata: None,
                     assets: None,
                     services: Vec::new(),
                     crons,

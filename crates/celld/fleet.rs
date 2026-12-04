@@ -900,6 +900,26 @@ async fn load_worker_at_pointer(
     let media_bindings = bindings(&manifest, "media")
         .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
         .collect();
+    // `version_metadata` (Homeflare patch): its `env` name and the frozen
+    // {id, tag, timestamp}; the id defaults to this deployment's version.
+    let version_metadata = bindings(&manifest, "version_metadata")
+        .next()
+        .and_then(|binding| {
+            let name = binding.get("name")?.as_str()?.to_string();
+            let id = binding
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(&manifest.version)
+                .to_string();
+            Some((
+                name,
+                serde_json::json!({
+                    "id": id,
+                    "tag": binding.get("tag").and_then(serde_json::Value::as_str).unwrap_or(""),
+                    "timestamp": binding.get("timestamp").and_then(serde_json::Value::as_str).unwrap_or(""),
+                }),
+            ))
+        });
     let services = service_bindings(&manifest);
     let vars = worker_vars(&manifest);
     let compat = crate::worker_compat(&manifest.raw_metadata);
@@ -957,6 +977,7 @@ async fn load_worker_at_pointer(
         asset_binding,
         loader_bindings,
         media_bindings,
+        version_metadata,
         assets,
         services,
         crons,
@@ -978,6 +999,9 @@ pub struct LoadedDeployment {
     /// `env` names of this script's Media Transformations bindings (Homeflare
     /// patch).
     pub media_bindings: Vec<String>,
+    /// The `version_metadata` binding's `env` name and its {id, tag,
+    /// timestamp} (Homeflare patch).
+    pub version_metadata: Option<(String, serde_json::Value)>,
     pub assets: Option<crate::assets::AssetResolver>,
     pub services: Vec<(String, String, Option<String>)>,
     /// `triggers.crons` from the manifest, driving the reserved cron cell.

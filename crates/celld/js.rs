@@ -1920,6 +1920,8 @@ pub struct WorkerConfig {
     loader_bindings: Vec<String>,
     /// `env` names of Media Transformations bindings (Homeflare patch).
     media_bindings: Vec<String>,
+    /// The `version_metadata` binding and its value (Homeflare patch).
+    version_metadata: Option<(String, serde_json::Value)>,
     /// Ambient outbound authority. Loaded workers may be denied.
     egress: EgressPolicy,
     /// Structured-clone values and host-minted service routes that a loaded
@@ -2067,6 +2069,7 @@ impl WorkerConfig {
             asset_binding: None,
             loader_bindings: Vec::new(),
             media_bindings: Vec::new(),
+            version_metadata: None,
             egress: EgressPolicy::Allow,
             loader_env: None,
             resource_limits: None,
@@ -2148,6 +2151,13 @@ impl WorkerConfig {
     /// (Homeflare patch).
     pub fn with_media(mut self, bindings: Vec<String>) -> Self {
         self.media_bindings = bindings;
+        self
+    }
+
+    /// Give this Worker a `version_metadata` binding: an `env` name and its
+    /// {id, tag, timestamp} (Homeflare patch).
+    pub fn with_version_metadata(mut self, binding: Option<(String, serde_json::Value)>) -> Self {
+        self.version_metadata = binding;
         self
     }
 

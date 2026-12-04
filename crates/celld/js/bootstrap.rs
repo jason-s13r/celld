@@ -683,6 +683,11 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         for name in &config.loader_bindings {
             lines.push_str(&format!("e[{:?}] = __celld.__makeLoader();\n", name));
         }
+        // Version metadata (Homeflare patch): a frozen {id, tag, timestamp},
+        // as on Cloudflare.
+        if let Some((name, value)) = &config.version_metadata {
+            lines.push_str(&format!("e[{:?}] = Object.freeze({});\n", name, value));
+        }
         // Media Transformations (Homeflare patch): the binding posts to the
         // node's media service, or says it has none.
         if !config.media_bindings.is_empty() {

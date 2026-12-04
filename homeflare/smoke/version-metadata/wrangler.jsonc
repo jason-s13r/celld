@@ -1,0 +1,12 @@
+{
+  "name": "version-metadata",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  // As Homeflare deploys it: its own version ID, tag and time.
+  "version_metadata": {
+    "binding": "CF_VERSION_METADATA",
+    "id": "7b2f4b49-9d0a-4d0e-8a2b-1f3c5d6e7f80",
+    "tag": "v1.2.3",
+    "timestamp": "2026-12-05T08:00:00.000Z"
+  }
+}

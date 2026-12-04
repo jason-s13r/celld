@@ -58,6 +58,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "r2_buckets",
     "worker_loaders",
     "media",
+    "version_metadata",
     "containers",
     "no_bundle",
     "define",
@@ -551,6 +552,14 @@ impl Built {
                     Some("media") => Some((
                         format!("env.{name} (Media)"),
                         "Media Transformations".to_string(),
+                    )),
+                    Some("version_metadata") => Some((
+                        format!("env.{name} (Version metadata)"),
+                        binding
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("this deployment's version")
+                            .to_string(),
                     )),
                     Some("plain_text") => Some((
                         format!("env.{name} (Text)"),
@@ -1905,6 +1914,59 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         }
         Some(_) => bail!("config `media` must be an object with a `binding` name"),
     };
+    // `version_metadata` (Homeflare patch): Cloudflare's {id, tag, timestamp}
+    // for the running version. A platform deploying through celld can set
+    // all three (Homeflare passes its own version ID, tag and time, so they
+    // match its Dashboard and `wrangler versions`); otherwise the id is the
+    // deployment's version, the tag is empty and the timestamp is now.
+    let version_metadata = match object.get("version_metadata") {
+        None => None,
+        Some(Value::Object(metadata)) => {
+            let binding = match metadata.get("binding") {
+                Some(Value::String(binding)) => binding.as_str(),
+                Some(_) => bail!("version_metadata `binding` must be a string"),
+                None => bail!("version_metadata has no `binding` name"),
+            };
+            if !valid_binding(binding) {
+                bail!("invalid version_metadata binding name: {binding:?}");
+            }
+            let field = |key: &str| -> anyhow::Result<Option<String>> {
+                match metadata.get(key) {
+                    None | Some(Value::Null) => Ok(None),
+                    Some(Value::String(value)) => Ok(Some(value.clone())),
+                    Some(_) => bail!("version_metadata `{key}` must be a string"),
+                }
+            };
+            let id = field("id")?;
+            let tag = field("tag")?.unwrap_or_default();
+            let timestamp = match field("timestamp")? {
+                Some(timestamp) => {
+                    chrono::DateTime::parse_from_rfc3339(&timestamp).map_err(|_| {
+                        anyhow!(
+                            "version_metadata `timestamp` must be an RFC 3339 time: {timestamp:?}"
+                        )
+                    })?;
+                    timestamp
+                }
+                None => chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            };
+            if let Some(key) = metadata
+                .keys()
+                .find(|key| !matches!(key.as_str(), "binding" | "id" | "tag" | "timestamp"))
+            {
+                bail!("version_metadata sets `{key}`, which celld does not support");
+            }
+            bindings.push(json!({
+                "type": "version_metadata",
+                "name": binding,
+                "id": id,
+                "tag": tag,
+                "timestamp": timestamp,
+            }));
+            Some(binding)
+        }
+        Some(_) => bail!("config `version_metadata` must be an object with a `binding` name"),
+    };
     let mut vars = BTreeMap::new();
     match object.get("vars") {
         None => {}
@@ -1971,7 +2033,8 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             || declared_vars
             || !r2_binding_names.is_empty()
             || !worker_loaders.is_empty()
-            || media_binding.is_some())
+            || media_binding.is_some()
+            || version_metadata.is_some())
     {
         bail!("an asset-only project cannot declare Worker bindings");
     }
