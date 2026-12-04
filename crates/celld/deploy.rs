@@ -57,6 +57,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "workflows",
     "r2_buckets",
     "worker_loaders",
+    "media",
     "containers",
     "no_bundle",
     "define",
@@ -546,6 +547,10 @@ impl Built {
                     Some("worker_loader") => Some((
                         format!("env.{name} (Worker Loader)"),
                         "Dynamic Workers".to_string(),
+                    )),
+                    Some("media") => Some((
+                        format!("env.{name} (Media)"),
+                        "Media Transformations".to_string(),
                     )),
                     Some("plain_text") => Some((
                         format!("env.{name} (Text)"),
@@ -1875,6 +1880,31 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             "name": binding,
         }));
     }
+    // `media` (Homeflare patch): a Media Transformations binding, served by
+    // the media service at CELLD_MEDIA_URL. Wrangler takes one, as an object
+    // with a `binding` name.
+    let media_binding = match object.get("media") {
+        None => None,
+        Some(Value::Object(media)) => {
+            let binding = match media.get("binding") {
+                Some(Value::String(binding)) => binding.as_str(),
+                Some(_) => bail!("media `binding` must be a string"),
+                None => bail!("media has no `binding` name"),
+            };
+            if !valid_binding(binding) {
+                bail!("invalid media binding name: {binding:?}");
+            }
+            if let Some(key) = media.keys().find(|key| key.as_str() != "binding") {
+                bail!("media sets `{key}`, which celld does not support");
+            }
+            bindings.push(json!({
+                "type": "media",
+                "name": binding,
+            }));
+            Some(binding)
+        }
+        Some(_) => bail!("config `media` must be an object with a `binding` name"),
+    };
     let mut vars = BTreeMap::new();
     match object.get("vars") {
         None => {}
@@ -1940,7 +1970,8 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             || service_count > 0
             || declared_vars
             || !r2_binding_names.is_empty()
-            || !worker_loaders.is_empty())
+            || !worker_loaders.is_empty()
+            || media_binding.is_some())
     {
         bail!("an asset-only project cannot declare Worker bindings");
     }

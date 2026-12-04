@@ -4053,6 +4053,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         .filter(|name| !name.is_empty())
                         .map(str::to_string)
                         .collect(),
+                    media_bindings: Vec::new(),
                     assets: None,
                     services: Vec::new(),
                     crons,

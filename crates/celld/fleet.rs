@@ -896,6 +896,10 @@ async fn load_worker_at_pointer(
     let loader_bindings = bindings(&manifest, "worker_loader")
         .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
         .collect();
+    // `media` (Homeflare patch): its `env` name, served by CELLD_MEDIA_URL.
+    let media_bindings = bindings(&manifest, "media")
+        .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
+        .collect();
     let services = service_bindings(&manifest);
     let vars = worker_vars(&manifest);
     let compat = crate::worker_compat(&manifest.raw_metadata);
@@ -952,6 +956,7 @@ async fn load_worker_at_pointer(
         prefix,
         asset_binding,
         loader_bindings,
+        media_bindings,
         assets,
         services,
         crons,
@@ -970,6 +975,9 @@ pub struct LoadedDeployment {
     /// `worker_loaders` config. A script reaches no loader that it does not
     /// declare, and each loader keeps a cache of its own loaded Workers.
     pub loader_bindings: Vec<String>,
+    /// `env` names of this script's Media Transformations bindings (Homeflare
+    /// patch).
+    pub media_bindings: Vec<String>,
     pub assets: Option<crate::assets::AssetResolver>,
     pub services: Vec<(String, String, Option<String>)>,
     /// `triggers.crons` from the manifest, driving the reserved cron cell.

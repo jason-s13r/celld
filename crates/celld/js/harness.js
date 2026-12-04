@@ -1132,6 +1132,103 @@ const __r2Multipart = (binding, bucketName, key, id) => ({
     await __r2_mp_abort(await id.host);
   },
 });
+// A `media` binding (Homeflare patch): Cloudflare's Media Transformations
+// API, `env.MEDIA.input(stream).transform(t).output(o)`, with the work done
+// by the node's media service (CELLD_MEDIA_URL, an ffmpeg service such as
+// Homeflare's homeflare-media). The binding sends the input and both option
+// objects in one POST to `<service>/transform`; the service validates them,
+// so its answers and error codes are the one source of truth. A result makes
+// its request once, when first read, and media(), contentType() and
+// response() share it.
+class MediaError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = "MediaError";
+    this.code = code;
+  }
+}
+const __mediaBody = (binding, media) => {
+  if (media instanceof ReadableStream) return media;
+  if (media instanceof ArrayBuffer || ArrayBuffer.isView(media) || media instanceof Blob) return media;
+  throw new TypeError(
+    `${binding}.input() takes a ReadableStream of the media's bytes`);
+};
+const __mediaResult = (binding, service, body, transform, output) => {
+  let answer = null;
+  const request = () => answer ??= (async () => {
+    if (!service) {
+      throw new MediaError(9500,
+        `${binding}: this celld node has no media service (set CELLD_MEDIA_URL)`);
+    }
+    // Read into bytes first: fetch() takes a stream only from its owner, and
+    // an R2 object's body (palm's case) belongs to the binding that made it.
+    // Inputs are at most Cloudflare's 100 MB.
+    const bytes = body instanceof ReadableStream
+      ? await new Response(body).arrayBuffer()
+      : body;
+    let response;
+    try {
+      response = await fetch(`${service.replace(/\/+$/, "")}/transform`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/octet-stream",
+          "x-media-transform": JSON.stringify({ transform, output }),
+        },
+        body: bytes,
+      });
+    } catch (error) {
+      throw new MediaError(9502,
+        `${binding}: the media service at ${service} can't be reached (${error?.message ?? error})`);
+    }
+    if (!response.ok) {
+      let code = 9500;
+      let message = `media service answered ${response.status}`;
+      try {
+        const error = await response.json();
+        if (Number.isInteger(error.code)) code = error.code;
+        if (typeof error.message === "string") message = error.message;
+      } catch { /* not JSON: keep the status */ }
+      throw new MediaError(code, `${binding}: ${message}`);
+    }
+    return response;
+  })();
+  return {
+    async media() { return (await request()).body; },
+    async contentType() {
+      return (await request()).headers.get("content-type") ?? "application/octet-stream";
+    },
+    async response() {
+      const response = await request();
+      return new Response(response.body, {
+        headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" },
+      });
+    },
+  };
+};
+__celld.__makeMediaBinding = (binding, service) => ({
+  input(media) {
+    const body = __mediaBody(binding, media);
+    let used = false;
+    const once = () => {
+      if (used) throw new TypeError(`${binding}: an input can be transformed once`);
+      used = true;
+    };
+    return {
+      transform(transform = {}) {
+        return {
+          output(output = {}) {
+            once();
+            return __mediaResult(binding, service, body, transform, output);
+          },
+        };
+      },
+      output(output = {}) {
+        once();
+        return __mediaResult(binding, service, body, {}, output);
+      },
+    };
+  },
+});
 __celld.__makeR2Bucket = (binding, bucketName) => ({
   async head(key) {
     const name = __r2Key(binding, "head", key);

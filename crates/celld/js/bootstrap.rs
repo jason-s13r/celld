@@ -683,6 +683,20 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         for name in &config.loader_bindings {
             lines.push_str(&format!("e[{:?}] = __celld.__makeLoader();\n", name));
         }
+        // Media Transformations (Homeflare patch): the binding posts to the
+        // node's media service, or says it has none.
+        if !config.media_bindings.is_empty() {
+            let service = std::env::var("CELLD_MEDIA_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty());
+            let service = serde_json::to_string(&service).unwrap_or_else(|_| "null".into());
+            for name in &config.media_bindings {
+                lines.push_str(&format!(
+                    "e[{:?}] = __celld.__makeMediaBinding({:?}, {});\n",
+                    name, name, service
+                ));
+            }
+        }
         lines
     };
     run_internal_snippet(scope, &src).ok_or_else(|| anyhow!("env install failed"))?;

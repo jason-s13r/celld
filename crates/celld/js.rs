@@ -1918,6 +1918,8 @@ pub struct WorkerConfig {
     /// binding gets a cache of its own, so a name loaded through one loader
     /// is a different Worker from the same name loaded through another.
     loader_bindings: Vec<String>,
+    /// `env` names of Media Transformations bindings (Homeflare patch).
+    media_bindings: Vec<String>,
     /// Ambient outbound authority. Loaded workers may be denied.
     egress: EgressPolicy,
     /// Structured-clone values and host-minted service routes that a loaded
@@ -2064,6 +2066,7 @@ impl WorkerConfig {
             services: Vec::new(),
             asset_binding: None,
             loader_bindings: Vec::new(),
+            media_bindings: Vec::new(),
             egress: EgressPolicy::Allow,
             loader_env: None,
             resource_limits: None,
@@ -2138,6 +2141,13 @@ impl WorkerConfig {
     /// Grant this Worker a Worker Loader binding at each `env` name.
     pub fn with_loaders(mut self, bindings: Vec<String>) -> Self {
         self.loader_bindings = bindings;
+        self
+    }
+
+    /// Grant this Worker a Media Transformations binding at each `env` name
+    /// (Homeflare patch).
+    pub fn with_media(mut self, bindings: Vec<String>) -> Self {
+        self.media_bindings = bindings;
         self
     }
 
