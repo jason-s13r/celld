@@ -6743,6 +6743,8 @@ ops! { OP_NAMES, install_op_functions,
         "__tcp_close" => tcp::op_tcp_close,
         "__tcp_starttls" => tcp::op_tcp_starttls,
         "__dns_lookup" => dns::op_dns_lookup,
+        "__domain_to_ascii" => node_url::op_domain_to_ascii,
+        "__domain_to_unicode" => node_url::op_domain_to_unicode,
         "__container_running" => container::op_container_running,
         "__container_address" => container::op_container_address,
         "__container_start" => container::op_container_start,
@@ -9958,6 +9960,7 @@ mod container;
 mod crypto;
 mod dns;
 mod html_rewriter;
+mod node_url;
 mod tcp;
 #[cfg(celld_internal_tests)]
 pub use tcp::test_extra_tls_root;

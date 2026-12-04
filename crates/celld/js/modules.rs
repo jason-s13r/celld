@@ -23,6 +23,7 @@ static_source!(NODE_EVENTS_SOURCE, "node_events.js");
 static_source!(NODE_OS_SOURCE, "node_os.js");
 static_source!(NODE_NET_SOURCE, "node_net.js");
 static_source!(NODE_DNS_SOURCE, "node_dns.js");
+static_source!(NODE_URL_SOURCE, "node_url.js");
 static_source!(NODE_PATH_SOURCE, "node_path.js");
 static_source!(NODE_BUFFER_SOURCE, "node_buffer.js");
 static_source!(NODE_CRYPTO_SOURCE, "node_crypto.js");
@@ -51,6 +52,7 @@ static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
     ("node_os.js", &NODE_OS_SOURCE),
     ("node_net.js", &NODE_NET_SOURCE),
     ("node_dns.js", &NODE_DNS_SOURCE),
+    ("node_url.js", &NODE_URL_SOURCE),
     ("node_path.js", &NODE_PATH_SOURCE),
     ("node_buffer.js", &NODE_BUFFER_SOURCE),
     ("node_crypto.js", &NODE_CRYPTO_SOURCE),
@@ -407,6 +409,12 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["dns/promises", "node:dns/promises"],
         global: "__dnsPromisesModule",
         source: &NODE_DNS_SOURCE,
+    },
+    // Homeflare patch: node:url without the legacy parser.
+    LazyModule {
+        specs: &["url", "node:url"],
+        global: "__urlModule",
+        source: &NODE_URL_SOURCE,
     },
     LazyModule {
         specs: &["path", "node:path", "path/posix", "node:path/posix"],
