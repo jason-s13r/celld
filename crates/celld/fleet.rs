@@ -920,6 +920,11 @@ async fn load_worker_at_pointer(
                 }),
             ))
         });
+    // Bindings the Homeflare patches install from their manifest entry as is
+    // (`ratelimit`).
+    let homeflare_bindings = bindings(&manifest, "ratelimit")
+        .cloned()
+        .collect();
     let services = service_bindings(&manifest);
     let vars = worker_vars(&manifest);
     let compat = crate::worker_compat(&manifest.raw_metadata);
@@ -978,6 +983,7 @@ async fn load_worker_at_pointer(
         loader_bindings,
         media_bindings,
         version_metadata,
+        homeflare_bindings,
         assets,
         services,
         crons,
@@ -1002,6 +1008,9 @@ pub struct LoadedDeployment {
     /// The `version_metadata` binding's `env` name and its {id, tag,
     /// timestamp} (Homeflare patch).
     pub version_metadata: Option<(String, serde_json::Value)>,
+    /// Manifest entries of the `ratelimit` and `send_email` bindings
+    /// (Homeflare patches).
+    pub homeflare_bindings: Vec<serde_json::Value>,
     pub assets: Option<crate::assets::AssetResolver>,
     pub services: Vec<(String, String, Option<String>)>,
     /// `triggers.crons` from the manifest, driving the reserved cron cell.

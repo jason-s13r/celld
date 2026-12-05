@@ -323,4 +323,5 @@ pub const HOMEFLARE_FEATURES: &[&str] = &[
     "response-clone-stream",
     "media",
     "version-metadata",
+    "ratelimits",
 ];

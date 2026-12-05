@@ -688,6 +688,21 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         if let Some((name, value)) = &config.version_metadata {
             lines.push_str(&format!("e[{:?}] = Object.freeze({});\n", name, value));
         }
+        // Rate limiting (Homeflare patch): counted on this node by the
+        // __ratelimit op.
+        for binding in &config.homeflare_bindings {
+            let field = |key: &str| binding.get(key).cloned().unwrap_or(serde_json::Value::Null);
+            if binding.get("type").and_then(serde_json::Value::as_str) == Some("ratelimit") {
+                lines.push_str(&format!(
+                    "e[{}] = __celld.__makeRateLimit({}, {}, {}, {});\n",
+                    field("name"),
+                    field("name"),
+                    field("namespace_id"),
+                    field("limit"),
+                    field("period")
+                ));
+            }
+        }
         // Media Transformations (Homeflare patch): the binding posts to the
         // node's media service, or says it has none.
         if !config.media_bindings.is_empty() {

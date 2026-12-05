@@ -1229,6 +1229,18 @@ __celld.__makeMediaBinding = (binding, service) => ({
     };
   },
 });
+// A `ratelimit` binding (Homeflare patch): Cloudflare's Rate Limiting API,
+// `await env.LIMITER.limit({ key })` -> `{ success }`. The node counts each
+// namespace id and key in fixed windows of the binding's period.
+__celld.__makeRateLimit = (binding, namespace, limit, period) => ({
+  async limit(options) {
+    const key = options?.key;
+    if (typeof key !== "string" || key === "") {
+      throw new TypeError(`${binding}.limit() needs { key: string }`);
+    }
+    return { success: __ratelimit(`${namespace}\u0000${key}`, limit, period) };
+  },
+});
 __celld.__makeR2Bucket = (binding, bucketName) => ({
   async head(key) {
     const name = __r2Key(binding, "head", key);

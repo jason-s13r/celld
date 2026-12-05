@@ -1,0 +1,11 @@
+{
+  "name": "ratelimit",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "ratelimits": [
+    { "name": "TWO", "namespace_id": "1001", "simple": { "limit": 2, "period": 60 } },
+    // Same namespace id: shares TWO's counts, as on Cloudflare.
+    { "name": "TWO_AGAIN", "namespace_id": "1001", "simple": { "limit": 2, "period": 60 } },
+    { "name": "OTHER", "namespace_id": 1002, "simple": { "limit": 1, "period": 10 } }
+  ]
+}

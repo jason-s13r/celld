@@ -59,6 +59,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "worker_loaders",
     "media",
     "version_metadata",
+    "ratelimits",
     "containers",
     "no_bundle",
     "define",
@@ -560,6 +561,14 @@ impl Built {
                             .and_then(Value::as_str)
                             .unwrap_or("this deployment's version")
                             .to_string(),
+                    )),
+                    Some("ratelimit") => Some((
+                        format!("env.{name} (Rate limit)"),
+                        format!(
+                            "{} requests / {} s per key, per node",
+                            binding.get("limit").and_then(Value::as_u64).unwrap_or(0),
+                            binding.get("period").and_then(Value::as_u64).unwrap_or(0)
+                        ),
                     )),
                     Some("plain_text") => Some((
                         format!("env.{name} (Text)"),
@@ -1967,6 +1976,60 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         }
         Some(_) => bail!("config `version_metadata` must be an object with a `binding` name"),
     };
+    // `ratelimits` (Homeflare patch): Cloudflare's Rate Limiting binding,
+    // `env.NAME.limit({ key })`. Each node counts in fixed windows, as each
+    // Cloudflare location counts on its own; a namespace_id shares counts
+    // between bindings with the same id.
+    let mut ratelimits = Vec::new();
+    match object.get("ratelimits") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for entry in list {
+                let Value::Object(entry) = entry else {
+                    bail!("each `ratelimits` entry must be an object");
+                };
+                let name = match entry.get("name") {
+                    Some(Value::String(name)) if valid_binding(name) => name.clone(),
+                    _ => bail!("a `ratelimits` entry needs a valid `name`"),
+                };
+                let namespace = match entry.get("namespace_id") {
+                    Some(Value::String(id)) if !id.is_empty() => id.clone(),
+                    Some(Value::Number(id)) => id.to_string(),
+                    _ => bail!("ratelimit {name} needs a `namespace_id`"),
+                };
+                let Some(Value::Object(simple)) = entry.get("simple") else {
+                    bail!("ratelimit {name} needs `simple: {{ limit, period }}`");
+                };
+                let limit = simple
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .filter(|limit| *limit > 0)
+                    .ok_or_else(|| anyhow!("ratelimit {name}: `simple.limit` must be a positive integer"))?;
+                let period = simple.get("period").and_then(Value::as_u64);
+                if !matches!(period, Some(10 | 60)) {
+                    bail!("ratelimit {name}: `simple.period` must be 10 or 60 (seconds), as on Cloudflare");
+                }
+                if let Some(key) = simple.keys().find(|key| !matches!(key.as_str(), "limit" | "period")) {
+                    bail!("ratelimit {name} sets `simple.{key}`, which celld does not support");
+                }
+                if let Some(key) = entry
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "name" | "namespace_id" | "simple"))
+                {
+                    bail!("ratelimit {name} sets `{key}`, which celld does not support");
+                }
+                bindings.push(json!({
+                    "type": "ratelimit",
+                    "name": name,
+                    "namespace_id": namespace,
+                    "limit": limit,
+                    "period": period,
+                }));
+                ratelimits.push(name);
+            }
+        }
+        Some(_) => bail!("config `ratelimits` must be an array"),
+    }
     let mut vars = BTreeMap::new();
     match object.get("vars") {
         None => {}
@@ -2034,7 +2097,8 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             || !r2_binding_names.is_empty()
             || !worker_loaders.is_empty()
             || media_binding.is_some()
-            || version_metadata.is_some())
+            || version_metadata.is_some()
+            || !ratelimits.is_empty())
     {
         bail!("an asset-only project cannot declare Worker bindings");
     }

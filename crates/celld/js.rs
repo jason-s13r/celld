@@ -1922,6 +1922,9 @@ pub struct WorkerConfig {
     media_bindings: Vec<String>,
     /// The `version_metadata` binding and its value (Homeflare patch).
     version_metadata: Option<(String, serde_json::Value)>,
+    /// Manifest entries of `ratelimit` and `send_email` bindings (Homeflare
+    /// patches).
+    homeflare_bindings: Vec<serde_json::Value>,
     /// Ambient outbound authority. Loaded workers may be denied.
     egress: EgressPolicy,
     /// Structured-clone values and host-minted service routes that a loaded
@@ -2070,6 +2073,7 @@ impl WorkerConfig {
             loader_bindings: Vec::new(),
             media_bindings: Vec::new(),
             version_metadata: None,
+            homeflare_bindings: Vec::new(),
             egress: EgressPolicy::Allow,
             loader_env: None,
             resource_limits: None,
@@ -2158,6 +2162,13 @@ impl WorkerConfig {
     /// {id, tag, timestamp} (Homeflare patch).
     pub fn with_version_metadata(mut self, binding: Option<(String, serde_json::Value)>) -> Self {
         self.version_metadata = binding;
+        self
+    }
+
+    /// Give this Worker the `ratelimit` and `send_email` bindings in these
+    /// manifest entries (Homeflare patches).
+    pub fn with_homeflare_bindings(mut self, bindings: Vec<serde_json::Value>) -> Self {
+        self.homeflare_bindings = bindings;
         self
     }
 
@@ -6763,6 +6774,7 @@ ops! { OP_NAMES, install_op_functions,
         "__tcp_close" => tcp::op_tcp_close,
         "__tcp_starttls" => tcp::op_tcp_starttls,
         "__dns_lookup" => dns::op_dns_lookup,
+        "__ratelimit" => ratelimit::op_ratelimit,
         "__domain_to_ascii" => node_url::op_domain_to_ascii,
         "__domain_to_unicode" => node_url::op_domain_to_unicode,
         "__container_running" => container::op_container_running,
@@ -9979,6 +9991,7 @@ fn webcrypto_return_bytes(
 mod container;
 mod crypto;
 mod dns;
+mod ratelimit;
 mod html_rewriter;
 mod node_url;
 mod tcp;

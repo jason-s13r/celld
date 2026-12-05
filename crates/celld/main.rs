@@ -4061,6 +4061,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         .collect(),
                     media_bindings: Vec::new(),
                     version_metadata: None,
+                    homeflare_bindings: Vec::new(),
                     assets: None,
                     services: Vec::new(),
                     crons,
