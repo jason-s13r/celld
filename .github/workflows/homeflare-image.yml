@@ -31,6 +31,8 @@ concurrency:
 jobs:
   image:
     name: Build and push
+    # GHCR takes GitHub's token only: a mirror (git.1j.nz) has its own forge's.
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     permissions:
