@@ -1,0 +1,9 @@
+{
+  "name": "send-email",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "send_email": [
+    { "name": "EMAIL" },
+    { "name": "LOCKED", "allowed_sender_addresses": ["bot@example.com"], "destination_address": "me@example.com" }
+  ]
+}

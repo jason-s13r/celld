@@ -29,6 +29,7 @@ An unsupported feature that does not cause an error is a defect.
 | [R2](services/r2.md) | **Yes** |
 | Version metadata (`version_metadata` binding) | **Yes** — `{ id, tag, timestamp }`; a platform can set all three in the config (Homeflare patch) |
 | Rate Limiting (`ratelimits`) | **Yes** — `limit({ key })`, counted per node in fixed windows of the period (Homeflare patch) |
+| Email Sending (`send_email` binding) | **Partial** — the Email Sending message object (no raw `EmailMessage`); needs an email service at `CELLD_EMAIL_URL`, such as Homeflare's relay to Cloudflare Email Sending (Homeflare patch) |
 | Media Transformations (`media` binding) | **Partial** — needs a media service at `CELLD_MEDIA_URL`, such as Homeflare's `homeflare-media` (Homeflare patch) |
 | Workers AI | **No** |
 | Vectorize | **No** |

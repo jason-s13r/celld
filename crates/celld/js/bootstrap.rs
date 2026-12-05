@@ -703,6 +703,22 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
                 ));
             }
         }
+        // Email Sending (Homeflare patch): the binding relays to the node's
+        // email service, or says it has none.
+        let email_service = serde_json::to_string(
+            &std::env::var("CELLD_EMAIL_URL").ok().filter(|url| !url.trim().is_empty()),
+        )
+        .unwrap_or_else(|_| "null".into());
+        let email_token = serde_json::to_string(&std::env::var("CELLD_EMAIL_TOKEN").ok())
+            .unwrap_or_else(|_| "null".into());
+        for binding in &config.homeflare_bindings {
+            if binding.get("type").and_then(serde_json::Value::as_str) == Some("send_email") {
+                let name = binding.get("name").cloned().unwrap_or(serde_json::Value::Null);
+                lines.push_str(&format!(
+                    "e[{name}] = __celld.__makeSendEmail({name}, {binding}, {email_service}, {email_token});\n"
+                ));
+            }
+        }
         // Media Transformations (Homeflare patch): the binding posts to the
         // node's media service, or says it has none.
         if !config.media_bindings.is_empty() {

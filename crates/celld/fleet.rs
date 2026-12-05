@@ -921,8 +921,9 @@ async fn load_worker_at_pointer(
             ))
         });
     // Bindings the Homeflare patches install from their manifest entry as is
-    // (`ratelimit`).
+    // (`ratelimit`, `send_email`).
     let homeflare_bindings = bindings(&manifest, "ratelimit")
+        .chain(bindings(&manifest, "send_email"))
         .cloned()
         .collect();
     let services = service_bindings(&manifest);

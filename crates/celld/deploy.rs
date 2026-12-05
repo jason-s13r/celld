@@ -60,6 +60,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "media",
     "version_metadata",
     "ratelimits",
+    "send_email",
     "containers",
     "no_bundle",
     "define",
@@ -569,6 +570,10 @@ impl Built {
                             binding.get("limit").and_then(Value::as_u64).unwrap_or(0),
                             binding.get("period").and_then(Value::as_u64).unwrap_or(0)
                         ),
+                    )),
+                    Some("send_email") => Some((
+                        format!("env.{name} (Email)"),
+                        "Email Sending".to_string(),
                     )),
                     Some("plain_text") => Some((
                         format!("env.{name} (Text)"),
@@ -2030,6 +2035,61 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         }
         Some(_) => bail!("config `ratelimits` must be an array"),
     }
+    // `send_email` (Homeflare patch): Cloudflare's Email Sending binding,
+    // `env.EMAIL.send({ from, to, subject, ... })`. The node relays each
+    // message to the email service at CELLD_EMAIL_URL (Homeflare sends it on
+    // through Cloudflare's Email Sending API). The address restrictions are
+    // checked by the binding.
+    let mut send_email = Vec::new();
+    match object.get("send_email") {
+        None => {}
+        Some(Value::Array(list)) => {
+            for entry in list {
+                let Value::Object(entry) = entry else {
+                    bail!("each `send_email` entry must be an object");
+                };
+                let name = match entry.get("name") {
+                    Some(Value::String(name)) if valid_binding(name) => name.clone(),
+                    _ => bail!("a `send_email` entry needs a valid `name`"),
+                };
+                let addresses = |key: &str| -> anyhow::Result<Value> {
+                    match entry.get(key) {
+                        None | Some(Value::Null) => Ok(Value::Null),
+                        Some(Value::Array(list)) if list.iter().all(Value::is_string) => {
+                            Ok(Value::Array(list.clone()))
+                        }
+                        Some(_) => bail!("send_email {name}: `{key}` must be a list of addresses"),
+                    }
+                };
+                let destination = match entry.get("destination_address") {
+                    None | Some(Value::Null) => Value::Null,
+                    Some(Value::String(address)) => Value::String(address.clone()),
+                    Some(_) => bail!("send_email {name}: `destination_address` must be a string"),
+                };
+                if let Some(key) = entry.keys().find(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "name"
+                            | "destination_address"
+                            | "allowed_destination_addresses"
+                            | "allowed_sender_addresses"
+                            | "remote"
+                    )
+                }) {
+                    bail!("send_email {name} sets `{key}`, which celld does not support");
+                }
+                bindings.push(json!({
+                    "type": "send_email",
+                    "name": name,
+                    "destination_address": destination,
+                    "allowed_destination_addresses": addresses("allowed_destination_addresses")?,
+                    "allowed_sender_addresses": addresses("allowed_sender_addresses")?,
+                }));
+                send_email.push(name);
+            }
+        }
+        Some(_) => bail!("config `send_email` must be an array"),
+    }
     let mut vars = BTreeMap::new();
     match object.get("vars") {
         None => {}
@@ -2098,7 +2158,8 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             || !worker_loaders.is_empty()
             || media_binding.is_some()
             || version_metadata.is_some()
-            || !ratelimits.is_empty())
+            || !ratelimits.is_empty()
+            || !send_email.is_empty())
     {
         bail!("an asset-only project cannot declare Worker bindings");
     }

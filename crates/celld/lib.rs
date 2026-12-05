@@ -324,4 +324,5 @@ pub const HOMEFLARE_FEATURES: &[&str] = &[
     "media",
     "version-metadata",
     "ratelimits",
+    "send-email",
 ];
