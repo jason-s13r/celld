@@ -159,6 +159,45 @@ table inet celld {
 }
 "#;
 
+/// homeflare: the fence for a rootless Podman engine, installed in the
+/// engine's rootless network namespace (`CELLD_FENCE_NETNS`), where the
+/// bridges live and the engine's user holds `CAP_NET_ADMIN`. Two changes from
+/// [`FENCE_RULES`], because the node is not that namespace's host but
+/// another container on another bridge in it. Its traffic to a container is
+/// forwarded, not input, so the replies are forwarded too and pass on
+/// `ct state`; the node sits in a private range the forward chain otherwise
+/// rejects. And Podman's resolver (aardvark-dns) answers on each bridge's
+/// gateway, an input to the namespace, so port 53 there stays open; the
+/// containers have no other resolver. Everything else is the same: no new
+/// connection into the namespace, nothing to the private ranges (the node,
+/// Homeflare, the LAN through pasta's 169.254 gateway).
+const FENCE_RULES_NETNS: &str = r#"table inet celld
+delete table inet celld
+table inet celld {
+  chain input {
+    type filter hook input priority -10; policy accept;
+    iifname { "celld0", "celld1" } ct state established,related accept
+    iifname { "celld0", "celld1" } meta l4proto { udp, tcp } th dport 53 accept
+    iifname { "celld0", "celld1" } reject
+  }
+  chain forward {
+    type filter hook forward priority -10; policy accept;
+    iifname { "celld0", "celld1" } ct state established,related accept
+    iifname { "celld0", "celld1" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject
+    iifname { "celld0", "celld1" } ip6 daddr { fe80::/10, fc00::/7 } reject
+  }
+}
+"#;
+
+/// homeflare: the network namespace the fence joins instead of the host's,
+/// as the engine names it (`ns:<path>`): a rootless Podman's rootless-netns,
+/// `$XDG_RUNTIME_DIR/containers/networks/rootless-netns/rootless-netns`.
+fn fence_netns() -> Option<String> {
+    std::env::var("CELLD_FENCE_NETNS")
+        .ok()
+        .filter(|path| !path.trim().is_empty())
+}
+
 /// Docker's bridge option that forbids traffic between two containers on
 /// the same bridge. The node still reaches every container, because it
 /// speaks from the host side of the bridge.
@@ -704,12 +743,17 @@ impl ContainerEngine {
         })?;
         self.ensure_image(&image).await?;
         self.networks().await?;
+        let netns = fence_netns();
+        let (rules, network_mode) = match &netns {
+            Some(path) => (FENCE_RULES_NETNS, format!("ns:{path}")),
+            None => (FENCE_RULES, "host".to_string()),
+        };
         let body = json!({
             "Image": image,
-            "Env": [format!("CELLD_NFT={FENCE_RULES}")],
+            "Env": [format!("CELLD_NFT={rules}")],
             "Cmd": ["sh", "-c", "printf '%s' \"$CELLD_NFT\" | nft -f -"],
             "Labels": { "celld.node": self.node, "celld.fence": "1" },
-            "HostConfig": { "NetworkMode": "host", "CapAdd": ["NET_ADMIN"] },
+            "HostConfig": { "NetworkMode": network_mode, "CapAdd": ["NET_ADMIN"] },
         });
         let created = self
             .docker
@@ -767,6 +811,7 @@ impl ContainerEngine {
         tracing::info!(
             event = "container_bridges_fenced",
             bridges = format!("{OPEN_BRIDGE},{INTERNAL_BRIDGE}"),
+            netns = netns.as_deref().unwrap_or("host"),
             "containers can reach the Internet and nothing of the node's own"
         );
         *fenced = true;
