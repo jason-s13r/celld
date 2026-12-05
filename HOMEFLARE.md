@@ -35,9 +35,12 @@ git fetch upstream && git rebase upstream/main
 
 ## Building
 
-Homeflare builds this repo into its runtime image: set
-`HOMEFLARE_CELLD_SOURCE=https://github.com/jason-s13r/celld.git` in
-`homeflare.env` (see Homeflare's README). By hand, with Podman:
+Each push to `main` builds `ghcr.io/jason-s13r/celld:<first 12 of the commit>`
+(and `:main`) with `.github/workflows/homeflare-image.yml`. Homeflare's runtime
+image builds on one of these, pinned in its `deploy/runtime/Containerfile`;
+`HOMEFLARE_CELLD_IMAGE` in `homeflare.env` picks another. To build celld from
+source instead, set `HOMEFLARE_CELLD_SOURCE` to a git URL (see Homeflare's
+README). By hand, with Podman:
 
 ```sh
 podman build -t localhost/homeflare-celld:dev \
