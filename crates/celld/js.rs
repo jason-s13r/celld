@@ -6742,6 +6742,7 @@ ops! { OP_NAMES, install_op_functions,
         "__tcp_shutdown" => tcp::op_tcp_shutdown,
         "__tcp_close" => tcp::op_tcp_close,
         "__tcp_starttls" => tcp::op_tcp_starttls,
+        "__dns_lookup" => dns::op_dns_lookup,
         "__container_running" => container::op_container_running,
         "__container_address" => container::op_container_address,
         "__container_start" => container::op_container_start,
@@ -9955,6 +9956,7 @@ fn webcrypto_return_bytes(
 
 mod container;
 mod crypto;
+mod dns;
 mod html_rewriter;
 mod tcp;
 #[cfg(celld_internal_tests)]

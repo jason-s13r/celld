@@ -152,6 +152,10 @@ execution.
 - `KeyObject.toCryptoKey()` applies the requested algorithm, extractability,
   and usages to an asymmetric key.
 - `node:zlib` implements only the synchronous gzip and deflate functions.
+- `node:net` provides `isIP`, `isIPv4` and `isIPv6` (Homeflare patch).
+- `node:dns` and `node:dns/promises` provide `lookup()`, which resolves
+  through the node's own resolver. The `resolve*()` functions are not
+  implemented (Homeflare patch).
 - `node:fs` provides `access`, `mkdir`, `realpath`, `stat`, `lstat`, and
   `readFile`. It exposes an empty, request-local `/tmp` and a read-only
   `/bundle` that contains the Worker modules.

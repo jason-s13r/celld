@@ -21,6 +21,8 @@ static_source!(NODE_TEST_SOURCE, "node_test.js");
 static_source!(NODE_UTIL_SOURCE, "node_util.js");
 static_source!(NODE_EVENTS_SOURCE, "node_events.js");
 static_source!(NODE_OS_SOURCE, "node_os.js");
+static_source!(NODE_NET_SOURCE, "node_net.js");
+static_source!(NODE_DNS_SOURCE, "node_dns.js");
 static_source!(NODE_PATH_SOURCE, "node_path.js");
 static_source!(NODE_BUFFER_SOURCE, "node_buffer.js");
 static_source!(NODE_CRYPTO_SOURCE, "node_crypto.js");
@@ -47,6 +49,8 @@ static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
     ("node_util.js", &NODE_UTIL_SOURCE),
     ("node_events.js", &NODE_EVENTS_SOURCE),
     ("node_os.js", &NODE_OS_SOURCE),
+    ("node_net.js", &NODE_NET_SOURCE),
+    ("node_dns.js", &NODE_DNS_SOURCE),
     ("node_path.js", &NODE_PATH_SOURCE),
     ("node_buffer.js", &NODE_BUFFER_SOURCE),
     ("node_crypto.js", &NODE_CRYPTO_SOURCE),
@@ -386,6 +390,23 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["os", "node:os"],
         global: "__osModule",
         source: &NODE_OS_SOURCE,
+    },
+    // Homeflare patch: node:net's address helpers and node:dns lookup().
+    LazyModule {
+        specs: &["net", "node:net"],
+        global: "__netModule",
+        source: &NODE_NET_SOURCE,
+    },
+    // One source sets both globals; either entry's guard covers the other.
+    LazyModule {
+        specs: &["dns", "node:dns"],
+        global: "__dnsModule",
+        source: &NODE_DNS_SOURCE,
+    },
+    LazyModule {
+        specs: &["dns/promises", "node:dns/promises"],
+        global: "__dnsPromisesModule",
+        source: &NODE_DNS_SOURCE,
     },
     LazyModule {
         specs: &["path", "node:path", "path/posix", "node:path/posix"],
