@@ -935,6 +935,84 @@ impl ContainerEngine {
     /// without. Docker implements an internal network by omitting the
     /// masquerade rule and the default route; the node still reaches the
     /// bridge address, which is all ingress needs.
+    /// homeflare: rootless Podman keeps a user's rootless-netns, where the
+    /// bridges and their fence live, only while a container on one of its
+    /// networks runs. The privileged engine's user runs nothing else, so
+    /// the namespace would not exist for the fence to load into, and would
+    /// go (with the rules) whenever its last runner stopped. An idle
+    /// container of the fence image on the internal bridge keeps it. Returns
+    /// whether it had to be started, which makes a new namespace.
+    async fn keep_netns(&self) -> anyhow::Result<bool> {
+        let name: String = format!("celld-netns-{}", self.node)
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let reply = self
+            .docker
+            .call("GET", &format!("/containers/{name}/json"), None)
+            .await?;
+        if reply.status.is_success()
+            && reply.json()?.pointer("/State/Running") == Some(&Value::Bool(true))
+        {
+            return Ok(false);
+        }
+        let image = FENCE_IMAGE.read().unwrap().clone().ok_or_else(|| {
+            anyhow!(
+                "this deployment has no fence image; deploy it again with this celld, which \
+                 saves the celld-fence image beside the container images"
+            )
+        })?;
+        self.ensure_image(&image).await?;
+        let (_, internal) = self.networks().await?;
+        let _ = self
+            .docker
+            .call(
+                "DELETE",
+                &format!("/containers/{name}?force=true&v=true"),
+                None,
+            )
+            .await;
+        let body = json!({
+            "Image": image,
+            "Cmd": ["sleep", "infinity"],
+            "Labels": { "celld.node": self.node, "celld.netns": "1" },
+            "HostConfig": {
+                "NetworkMode": internal,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"],
+                "Init": true,
+            },
+        });
+        self.docker
+            .expect(
+                "POST",
+                &format!("/containers/create?name={name}"),
+                Some(body),
+                "create netns container",
+            )
+            .await?;
+        self.docker
+            .expect(
+                "POST",
+                &format!("/containers/{name}/start"),
+                None,
+                "start netns container",
+            )
+            .await?;
+        tracing::info!(
+            event = "container_netns_kept",
+            container = %name,
+            "an idle container keeps the privileged engine's network namespace"
+        );
+        Ok(true)
+    }
+
     async fn networks(&self) -> anyhow::Result<(String, String)> {
         let mut guard = self.networks.lock().await;
         if let Some(names) = guard.as_ref() {
@@ -1020,6 +1098,10 @@ impl ContainerEngine {
     /// process; a restart re-applies them, which is idempotent.
     pub async fn ensure_fence(&self) -> anyhow::Result<()> {
         let mut fenced = self.fenced.lock().await;
+        // homeflare: a new rootless-netns has none of the rules.
+        if self.privileged && self.keep_netns().await? {
+            *fenced = None;
+        }
         let netns = fence_netns(self.privileged);
         let (rules, network_mode) = match &netns {
             Some(path) => (FENCE_RULES_NETNS, format!("ns:{path}")),
