@@ -207,6 +207,58 @@ impl Docker {
         Ok(reply)
     }
 
+    /// POST a file as the request body, streamed rather than read into
+    /// memory (homeflare: `images/load` of a tar that can be gigabytes).
+    /// The connection is driven by the ambient runtime, as [`drive`] does.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn post_file(
+        &self,
+        path: &str,
+        file: tokio::fs::File,
+        content_type: &str,
+        what: &str,
+    ) -> anyhow::Result<Reply> {
+        use futures_util::TryStreamExt;
+        use http_body_util::StreamBody;
+        use hyper::body::Frame;
+        let stream = tokio_util::io::ReaderStream::with_capacity(file, 1 << 20).map_ok(Frame::data);
+        let body = http_body_util::combinators::BoxBody::new(StreamBody::new(stream));
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("{API}{path}"))
+            .header(HOST, "docker")
+            .header(CONTENT_TYPE, content_type)
+            .body(body)
+            .context("build Docker request")?;
+        let stream = self.connect().await?;
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("HTTP handshake with the container engine")?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let response = sender
+            .send_request(request)
+            .await
+            .context("send request to the container engine")?;
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .context("read Docker response")?
+            .to_bytes();
+        let reply = Reply { status, body };
+        if !reply.status.is_success() {
+            return Err(anyhow!(
+                "{what} failed with [{}] {}",
+                reply.status.as_u16(),
+                reply.message()
+            ));
+        }
+        Ok(reply)
+    }
+
     /// `POST /exec/{id}/start` with `Upgrade: tcp`: the daemon answers 101
     /// and the connection becomes the process's stdin and its multiplexed
     /// stdout/stderr. The returned stream is that connection.

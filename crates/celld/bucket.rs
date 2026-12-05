@@ -64,6 +64,14 @@ mod internal_tests {
     include!(env!("CELLD_INTERNAL_BUCKET_TESTS"));
 }
 
+/// The part size of [`Bucket::put_large`] and the range size of
+/// [`Bucket::get_large`]: comfortably above S3's 5 MiB part minimum, small
+/// enough that one part fits the client's per-request timeout on a slow link.
+const LARGE_PART: usize = 16 << 20;
+/// Parts uploading at once in [`Bucket::put_large`]; with [`LARGE_PART`] this
+/// bounds the memory an upload holds.
+const LARGE_PARTS_IN_FLIGHT: usize = 4;
+
 /// The stored form of an empty blob key segment. See [`Bucket::blob_path`].
 const EMPTY_SEGMENT: &str = "%";
 
@@ -955,6 +963,101 @@ impl Bucket {
                 Err(anyhow!(error).context(format!("head {}://{}/{key}", self.scheme(), self.name)))
             }
         }
+    }
+
+    /// Write a large object from a stream in parts (homeflare: container
+    /// image tars, which are gigabytes). A single `put` has to finish within
+    /// the client's per-request timeout and holds the whole body in memory;
+    /// a part is one request of [`LARGE_PART`] bytes. The upload completes
+    /// only when `reader` reaches its end; an error aborts it, so a reader
+    /// cut short leaves nothing under the key.
+    pub async fn put_large(
+        &self,
+        key: &str,
+        mut reader: impl tokio::io::AsyncRead + Unpin,
+    ) -> anyhow::Result<u64> {
+        use tokio::io::AsyncReadExt;
+        let path = Path::from(self.key(key).as_str());
+        let scoped = self.key(key);
+        let upload = self.store.put_multipart(&path).await.with_context(|| {
+            format!("begin multipart {}://{}/{scoped}", self.scheme(), self.name)
+        })?;
+        let mut writer = object_store::WriteMultipart::new_with_chunk_size(upload, LARGE_PART);
+        let mut buf = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        let result: anyhow::Result<()> = async {
+            loop {
+                let n = reader.read(&mut buf).await.context("read the upload")?;
+                if n == 0 {
+                    return Ok(());
+                }
+                total += n as u64;
+                writer
+                    .wait_for_capacity(LARGE_PARTS_IN_FLIGHT)
+                    .await
+                    .with_context(|| format!("write {}://{}/{scoped}", self.scheme(), self.name))?;
+                writer.write(&buf[..n]);
+            }
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                writer.finish().await.with_context(|| {
+                    format!("complete {}://{}/{scoped}", self.scheme(), self.name)
+                })?;
+                Ok(total)
+            }
+            Err(error) => {
+                let _ = writer.abort().await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Read a large object into `file` with ranged reads of [`LARGE_PART`]
+    /// bytes, each its own request, so no one request has to carry the
+    /// whole object within the client's timeout. `None` when the key does
+    /// not exist.
+    pub async fn get_large(
+        &self,
+        key: &str,
+        file: &mut tokio::fs::File,
+    ) -> anyhow::Result<Option<u64>> {
+        use tokio::io::AsyncWriteExt;
+        let Some((size, _)) = self.head(key).await? else {
+            return Ok(None);
+        };
+        let path = Path::from(self.key(key).as_str());
+        let scoped = self.key(key);
+        let mut offset = 0u64;
+        while offset < size {
+            let end = (offset + LARGE_PART as u64).min(size);
+            let options = GetOptions {
+                range: Some(GetRange::Bounded(offset..end)),
+                ..GetOptions::default()
+            };
+            let bytes = self
+                .store
+                .get_opts(&path, options)
+                .await
+                .with_context(|| format!("read {}://{}/{scoped}", self.scheme(), self.name))?
+                .bytes()
+                .await
+                .with_context(|| format!("read {}://{}/{scoped}", self.scheme(), self.name))?;
+            if bytes.is_empty() {
+                anyhow::bail!(
+                    "read {}://{}/{scoped}: empty range at {offset} of {size}",
+                    self.scheme(),
+                    self.name
+                );
+            }
+            file.write_all(&bytes)
+                .await
+                .context("write the downloaded object")?;
+            offset += bytes.len() as u64;
+        }
+        file.flush().await.context("write the downloaded object")?;
+        Ok(Some(size))
     }
 
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
@@ -2147,4 +2250,90 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
             || text.contains("status code: 403 Forbidden")
             || text.contains("status code: 401 Unauthorized")
     })
+}
+
+/// homeflare: `put_large` and `get_large` against a real S3 endpoint. Run
+/// with `CELLD_TEST_S3_ENDPOINT` set (e.g. moto_server) and `--ignored`.
+#[cfg(test)]
+mod large_object_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    #[allow(clippy::disallowed_methods)]
+    async fn large_object_round_trip() {
+        let endpoint = std::env::var("CELLD_TEST_S3_ENDPOINT").expect("CELLD_TEST_S3_ENDPOINT");
+        let bucket = Bucket::open(
+            "s3://celld-large/fleet",
+            Some(&endpoint),
+            "us-east-1",
+            Some(StaticCredentials {
+                access_key_id: "test".into(),
+                secret_access_key: "test".into(),
+                session_token: None,
+            }),
+            None,
+        )
+        .unwrap();
+        // Two and a half parts, with bytes that differ by position.
+        let size = LARGE_PART * 2 + LARGE_PART / 2;
+        let body: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let written = bucket
+            .put_large("deploy/images/x.tar", std::io::Cursor::new(body.clone()))
+            .await
+            .unwrap();
+        assert_eq!(written, size as u64);
+        let (stored, _) = bucket.head("deploy/images/x.tar").await.unwrap().unwrap();
+        assert_eq!(stored, size as u64);
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let mut file = tokio::fs::File::from_std(temp.reopen().unwrap());
+        let read = bucket
+            .get_large("deploy/images/x.tar", &mut file)
+            .await
+            .unwrap();
+        assert_eq!(read, Some(size as u64));
+        drop(file);
+        assert!(
+            std::fs::read(temp.path()).unwrap() == body,
+            "downloaded bytes differ"
+        );
+        assert_eq!(
+            bucket
+                .get_large(
+                    "deploy/images/none.tar",
+                    &mut tokio::fs::File::from_std(temp.reopen().unwrap())
+                )
+                .await
+                .unwrap(),
+            None
+        );
+
+        // A reader that fails partway leaves nothing behind.
+        struct Failing(usize);
+        impl tokio::io::AsyncRead for Failing {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.0 == 0 {
+                    return std::task::Poll::Ready(Err(std::io::Error::other("save failed")));
+                }
+                let n = self.0.min(buf.remaining()).min(1 << 20);
+                buf.put_slice(&vec![7u8; n]);
+                self.0 -= n;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        assert!(bucket
+            .put_large("deploy/images/bad.tar", Failing(LARGE_PART + 5))
+            .await
+            .is_err());
+        assert!(bucket
+            .head("deploy/images/bad.tar")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

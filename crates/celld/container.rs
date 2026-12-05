@@ -575,14 +575,27 @@ impl ContainerEngine {
             .as_ref()
             .ok_or_else(|| anyhow!("image {image} is not present in the container engine"))?;
         let key = image_key(image);
-        let (tar, _) = bucket.get(&key).await?.ok_or_else(|| {
+        // homeflare: download in ranges to a temporary file and stream it to
+        // the engine. An image tar is often gigabytes: one `get` would hold
+        // it all in memory and has to finish within the bucket client's
+        // per-request timeout.
+        let temp = tempfile::NamedTempFile::new().context("temporary file for the image")?;
+        let mut file = tokio::fs::File::from_std(temp.reopen().context("open the image file")?);
+        let bytes = bucket.get_large(&key, &mut file).await?.ok_or_else(|| {
             anyhow!("image {image} is not in the bucket at {key}; run `celld deploy`")
         })?;
-        let bytes = tar.len();
+        drop(file);
+        let file = tokio::fs::File::from_std(temp.reopen().context("open the image file")?);
         let reply = self
             .docker
-            .post_octets("/images/load?quiet=true", tar, "load image")
+            .post_file(
+                "/images/load?quiet=true",
+                file,
+                "application/x-tar",
+                "load image",
+            )
             .await?;
+        drop(temp);
         tracing::info!(
             image,
             bytes,

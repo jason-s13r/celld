@@ -571,10 +571,9 @@ impl Built {
                             binding.get("period").and_then(Value::as_u64).unwrap_or(0)
                         ),
                     )),
-                    Some("send_email") => Some((
-                        format!("env.{name} (Email)"),
-                        "Email Sending".to_string(),
-                    )),
+                    Some("send_email") => {
+                        Some((format!("env.{name} (Email)"), "Email Sending".to_string()))
+                    }
                     Some("plain_text") => Some((
                         format!("env.{name} (Text)"),
                         "Environment Variable".to_string(),
@@ -892,18 +891,101 @@ async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
     if bucket.head(&key).await?.is_some() {
         return Ok(());
     }
-    let output = Command::new(engine_cli())
+    // homeflare: stream the tar into a multipart upload. An image is often
+    // gigabytes, and one `put` would hold it all in memory and has to finish
+    // within the bucket client's per-request timeout.
+    let mut child = tokio::process::Command::new(engine_cli())
         .args(["save", image])
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .context("save container image")?;
-    if !output.status.success() {
-        bail!(
+    let stdout = child
+        .stdout
+        .take()
+        .context("save container image: no stdout")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("save container image: no stderr")?;
+    let errors = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut text = String::new();
+        let mut stderr = stderr;
+        let _ = stderr.read_to_string(&mut text).await;
+        text
+    });
+    // A save that fails partway ends its stdout early, which would complete
+    // a truncated tar. So the upload reads through a gate that holds the end
+    // of the stream until the save has exited successfully.
+    let gate = SaveGate {
+        stdout,
+        child: Some(child),
+        exit: None,
+        ended: false,
+    };
+    let uploaded = bucket.put_large(&key, gate).await;
+    let stderr = errors.await.unwrap_or_default();
+    match uploaded {
+        Ok(_) => Ok(()),
+        Err(error) if !stderr.trim().is_empty() => Err(error.context(format!(
             "save container image failed:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim_end()
-        );
+            stderr.trim_end()
+        ))),
+        Err(error) => Err(error.context("save container image")),
     }
-    bucket.put(&key, output.stdout).await
+}
+
+/// `podman save`'s stdout, ending only once the save has exited with
+/// success; a failed save turns its end of stream into an error, which
+/// aborts the multipart upload instead of completing a truncated tar.
+struct SaveGate {
+    stdout: tokio::process::ChildStdout,
+    child: Option<tokio::process::Child>,
+    exit: Option<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send>,
+        >,
+    >,
+    /// The save exited successfully: every further read is end of stream.
+    ended: bool,
+}
+
+impl tokio::io::AsyncRead for SaveGate {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        let this = &mut *self;
+        if this.ended {
+            return Poll::Ready(Ok(()));
+        }
+        if this.exit.is_none() {
+            let before = buf.filled().len();
+            match std::pin::Pin::new(&mut this.stdout).poll_read(cx, buf) {
+                Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                    let mut child = this.child.take().expect("save child");
+                    this.exit = Some(Box::pin(async move { child.wait().await }));
+                }
+                other => return other,
+            }
+        }
+        match this.exit.as_mut().expect("exit future").as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(status)) if status.success() => {
+                this.ended = true;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Ok(status)) => Poll::Ready(Err(std::io::Error::other(format!(
+                "the image save exited with {status}"
+            )))),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    }
 }
 
 pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
@@ -2009,12 +2091,17 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
                     .get("limit")
                     .and_then(Value::as_u64)
                     .filter(|limit| *limit > 0)
-                    .ok_or_else(|| anyhow!("ratelimit {name}: `simple.limit` must be a positive integer"))?;
+                    .ok_or_else(|| {
+                        anyhow!("ratelimit {name}: `simple.limit` must be a positive integer")
+                    })?;
                 let period = simple.get("period").and_then(Value::as_u64);
                 if !matches!(period, Some(10 | 60)) {
                     bail!("ratelimit {name}: `simple.period` must be 10 or 60 (seconds), as on Cloudflare");
                 }
-                if let Some(key) = simple.keys().find(|key| !matches!(key.as_str(), "limit" | "period")) {
+                if let Some(key) = simple
+                    .keys()
+                    .find(|key| !matches!(key.as_str(), "limit" | "period"))
+                {
                     bail!("ratelimit {name} sets `simple.{key}`, which celld does not support");
                 }
                 if let Some(key) = entry
