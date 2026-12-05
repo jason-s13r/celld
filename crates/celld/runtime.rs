@@ -1259,7 +1259,7 @@ impl RuntimeManager {
         // answers it here, before the object exists. A container a previous
         // activation on this node left running is adopted by name.
         if config.container_class(class) {
-            let engine = crate::container::engine().await?;
+            let engine = crate::container::engine_for(class).await?;
             engine.attach(&cell, class).await?;
         }
         let startup_timing = CellIsolateStartupTiming {
@@ -1403,7 +1403,7 @@ impl RuntimeManager {
         // No facet opens once the stop begins; the facet loop below stops
         // the streams this answers again, with any that opened before.
         self.facets.stopping(cell, epoch);
-        if let Some(engine) = crate::container::engine_if_ready() {
+        if let Some(engine) = crate::container::engine_if_ready_for_scope(cell) {
             // Only an idle eviction keeps the cell on this node, so only it
             // keeps the container: the next activation here reconnects.
             let release = match &mode {

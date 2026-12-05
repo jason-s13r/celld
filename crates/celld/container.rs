@@ -132,13 +132,20 @@ pub fn instance_memory_bytes(instance_type: Option<&str>) -> u64 {
 /// peers can sum a class's instances across the fleet for `max_instances`.
 /// Empty when no engine has connected.
 pub fn running_instances_by_class() -> std::collections::BTreeMap<String, u64> {
-    engine_if_ready().map_or_else(Default::default, |engine| {
-        engine.running_instances_by_class()
-    })
+    let mut counts = std::collections::BTreeMap::new();
+    for engine in ready_engines() {
+        for (class, count) in engine.running_instances_by_class() {
+            *counts.entry(class).or_insert(0) += count;
+        }
+    }
+    counts
 }
 /// Processes one container can hold. Cloudflare publishes no number; this
 /// is room for a build tool's process tree and far short of a fork bomb.
 const PIDS_LIMIT: u64 = 1024;
+/// homeflare: a privileged container's ceiling, which also holds the
+/// containers its own Docker daemon runs (a CI job's services and builds).
+const PRIVILEGED_PIDS_LIMIT: u64 = 8192;
 /// The host interfaces of the two bridges, named so the fence can address
 /// them; Docker's default `br-<id>` changes with every recreation.
 const OPEN_BRIDGE: &str = "celld0";
@@ -261,8 +268,14 @@ async fn fence_endpoint(text: &str) -> anyhow::Result<(std::net::Ipv4Addr, u16)>
 ///   bridges reach those endpoints, ahead of the rejects.
 ///
 /// Everything else stays fenced. Returns the rules to add to the table.
-async fn fence_rules(base: &str) -> anyhow::Result<String> {
+///
+/// homeflare: the privileged engine's fence has no exceptions (`privileged`):
+/// they name addresses on the default engine's network.
+async fn fence_rules(base: &str, privileged: bool) -> anyhow::Result<String> {
     let list = |name: &str| -> Vec<String> {
+        if privileged {
+            return Vec::new();
+        }
         std::env::var(name)
             .unwrap_or_default()
             .split(',')
@@ -312,6 +325,7 @@ async fn fence_rules(base: &str) -> anyhow::Result<String> {
     // restarts).
     if let Some(node) = std::env::var("CELLD_FENCE_NODE")
         .ok()
+        .filter(|_| !privileged)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
@@ -345,8 +359,13 @@ async fn fence_rules(base: &str) -> anyhow::Result<String> {
 /// homeflare: the network namespace the fence joins instead of the host's,
 /// as the engine names it (`ns:<path>`): a rootless Podman's rootless-netns,
 /// `$XDG_RUNTIME_DIR/containers/networks/rootless-netns/rootless-netns`.
-fn fence_netns() -> Option<String> {
-    std::env::var("CELLD_FENCE_NETNS")
+fn fence_netns(privileged: bool) -> Option<String> {
+    let name = if privileged {
+        "CELLD_PRIVILEGED_FENCE_NETNS"
+    } else {
+        "CELLD_FENCE_NETNS"
+    };
+    std::env::var(name)
         .ok()
         .filter(|path| !path.trim().is_empty())
 }
@@ -501,6 +520,8 @@ pub struct ContainerEngine {
     /// homeflare: what running containers may reserve together; see
     /// `container_memory_budget`. `None`: no budget.
     memory_budget: Option<u64>,
+    /// homeflare: the engine of privileged classes; see `PRIVILEGED_ENGINE`.
+    privileged: bool,
 }
 
 /// What the runtime told this module about the node: set once at start.
@@ -603,21 +624,100 @@ pub fn engine_if_ready() -> Option<Arc<ContainerEngine>> {
     ENGINE.get().cloned()
 }
 
+/// homeflare: the engine for classes that run privileged, connected on
+/// first use. `CELLD_PRIVILEGED_CONTAINER_CLASSES` names them (a CI runner
+/// that starts its own Docker daemon, as on Cloudflare), and
+/// `CELLD_PRIVILEGED_CONTAINER_HOST` the engine they run on: another
+/// user's rootless Podman, so a container that escapes its privileges
+/// lands as that user rather than the node's. Its bridges are fenced in
+/// `CELLD_PRIVILEGED_FENCE_NETNS`, without the default engine's exceptions.
+static PRIVILEGED_ENGINE: tokio::sync::OnceCell<Arc<ContainerEngine>> =
+    tokio::sync::OnceCell::const_new();
+
+/// Whether `class` runs on the privileged engine.
+pub fn privileged_class(class: &str) -> bool {
+    std::env::var("CELLD_PRIVILEGED_CONTAINER_CLASSES")
+        .unwrap_or_default()
+        .split(',')
+        .any(|name| name.trim() == class)
+}
+
+/// The class of a cell scope (`Class:id`).
+fn scope_class(scope: &str) -> &str {
+    scope.split_once(':').map_or(scope, |(class, _)| class)
+}
+
+/// The engine a class's containers run on, connecting on the first call.
+pub async fn engine_for(class: &str) -> anyhow::Result<Arc<ContainerEngine>> {
+    if !privileged_class(class) {
+        return engine().await;
+    }
+    PRIVILEGED_ENGINE
+        .get_or_try_init(|| async {
+            let host = std::env::var("CELLD_PRIVILEGED_CONTAINER_HOST").unwrap_or_default();
+            let socket = host.strip_prefix("unix://").ok_or_else(|| {
+                anyhow!(
+                    "container class {class} runs privileged, but \
+                     CELLD_PRIVILEGED_CONTAINER_HOST is not a unix:// socket: {host:?}"
+                )
+            })?;
+            let (node, bucket, dns, data_dir) = {
+                let config = CONFIG.read().unwrap();
+                let config = config.as_ref().ok_or_else(|| {
+                    anyhow!("the container engine is not configured on this node")
+                })?;
+                (
+                    config.node.clone(),
+                    config.bucket.clone(),
+                    config.dns.clone(),
+                    config.data_dir.clone(),
+                )
+            };
+            let mut engine =
+                ContainerEngine::connect(Docker::new(socket), node, bucket, None, dns, data_dir)
+                    .await?;
+            engine.privileged = true;
+            Ok(Arc::new(engine))
+        })
+        .await
+        .cloned()
+}
+
+/// The engine of a cell scope's class, connecting on the first call.
+pub async fn engine_for_scope(scope: &str) -> anyhow::Result<Arc<ContainerEngine>> {
+    engine_for(scope_class(scope)).await
+}
+
+/// The engine of a cell scope's class, only if a previous call connected it.
+pub fn engine_if_ready_for_scope(scope: &str) -> Option<Arc<ContainerEngine>> {
+    if privileged_class(scope_class(scope)) {
+        PRIVILEGED_ENGINE.get().cloned()
+    } else {
+        engine_if_ready()
+    }
+}
+
+/// Every engine a previous call connected.
+fn ready_engines() -> impl Iterator<Item = Arc<ContainerEngine>> {
+    [ENGINE.get().cloned(), PRIVILEGED_ENGINE.get().cloned()]
+        .into_iter()
+        .flatten()
+}
+
 /// Destroy every container of this node at process exit. A preserve
 /// shutdown (`celld dev` on Ctrl-C) keeps its cells resident and stops
 /// none of them, and a handoff cut by the deadline leaves cells behind
 /// too; without this their containers ran on until the next start of the
 /// same node reaped them, invisible to the object that owned them.
 pub async fn shutdown() {
-    let Some(engine) = engine_if_ready() else {
-        return;
-    };
-    if let Err(error) = engine.reap().await {
-        tracing::warn!(
-            event = "container_shutdown_reap_failed",
-            error = %format!("{error:#}"),
-            "containers of this node may still be running"
-        );
+    for engine in ready_engines() {
+        if let Err(error) = engine.reap().await {
+            tracing::warn!(
+                event = "container_shutdown_reap_failed",
+                error = %format!("{error:#}"),
+                "containers of this node may still be running"
+            );
+        }
     }
 }
 
@@ -626,20 +726,41 @@ pub async fn shutdown() {
 /// engine still serves every other class, and the container class fails
 /// at its first `start()` with the same message.
 pub async fn prewarm() {
-    let engine = match engine().await {
-        Ok(engine) => engine,
-        Err(error) => {
-            tracing::warn!(error = %format!("{error:#}"), "containers are unavailable on this node");
-            return;
+    let specs = SPECS.read().unwrap().clone();
+    // homeflare: the privileged engine too, when a class runs there; each
+    // engine loads only its own classes' images.
+    let privileged = specs
+        .iter()
+        .find(|spec| privileged_class(&spec.class_name))
+        .map(|spec| spec.class_name.clone());
+    let engines = [
+        Some(engine().await),
+        match privileged {
+            Some(class) => Some(engine_for(&class).await),
+            None => None,
+        },
+    ];
+    for engine in engines.into_iter().flatten() {
+        match engine {
+            Ok(engine) => prewarm_engine(&engine, &specs).await,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "containers are unavailable on this node");
+            }
         }
-    };
+    }
+}
+
+async fn prewarm_engine(engine: &ContainerEngine, specs: &[Arc<ContainerSpec>]) {
     if let Err(error) = engine.ensure_fence().await {
         tracing::warn!(
             error = %format!("{error:#}"),
+            privileged = engine.privileged,
             "the container bridges are not fenced; no container starts on this node"
         );
     }
-    let specs = SPECS.read().unwrap().clone();
+    let specs = specs
+        .iter()
+        .filter(|spec| privileged_class(&spec.class_name) == engine.privileged);
     for spec in specs {
         if let Err(error) = engine.ensure_image(&spec.image).await {
             tracing::warn!(
@@ -708,6 +829,7 @@ impl ContainerEngine {
             networks: tokio::sync::Mutex::new(None),
             fenced: tokio::sync::Mutex::new(None),
             memory_budget: container_memory_budget()?,
+            privileged: false,
         };
         engine.reap().await?;
         Ok(engine)
@@ -739,7 +861,11 @@ impl ContainerEngine {
             if let Some(id) = entry.get("Id").and_then(Value::as_str) {
                 let _ = self
                     .docker
-                    .call("DELETE", &format!("/containers/{id}?force=true"), None)
+                    .call(
+                        "DELETE",
+                        &format!("/containers/{id}?force=true&v=true"),
+                        None,
+                    )
                     .await;
             }
         }
@@ -894,12 +1020,12 @@ impl ContainerEngine {
     /// process; a restart re-applies them, which is idempotent.
     pub async fn ensure_fence(&self) -> anyhow::Result<()> {
         let mut fenced = self.fenced.lock().await;
-        let netns = fence_netns();
+        let netns = fence_netns(self.privileged);
         let (rules, network_mode) = match &netns {
             Some(path) => (FENCE_RULES_NETNS, format!("ns:{path}")),
             None => (FENCE_RULES, "host".to_string()),
         };
-        let rules = fence_rules(rules).await?;
+        let rules = fence_rules(rules, self.privileged).await?;
         if fenced.as_deref() == Some(rules.as_str()) {
             return Ok(());
         }
@@ -968,7 +1094,11 @@ impl ContainerEngine {
         .await;
         let _ = self
             .docker
-            .call("DELETE", &format!("/containers/{id}?force=true"), None)
+            .call(
+                "DELETE",
+                &format!("/containers/{id}?force=true&v=true"),
+                None,
+            )
             .await;
         outcome.context("fence the container bridges")?;
         tracing::info!(
@@ -1115,7 +1245,13 @@ impl ContainerEngine {
         let Some(budget) = self.memory_budget else {
             return Ok(());
         };
-        let reserved = self.reserved_memory_bytes();
+        // homeflare: both engines' containers share the node's memory.
+        let mut reserved = self.reserved_memory_bytes();
+        for other in ready_engines() {
+            if !std::ptr::eq(other.as_ref(), self) {
+                reserved += other.reserved_memory_bytes();
+            }
+        }
         let mib = 1024 * 1024;
         anyhow::ensure!(
             reserved <= budget,
@@ -1245,7 +1381,7 @@ impl ContainerEngine {
             .docker
             .call(
                 "DELETE",
-                &format!("/containers/{}?force=true", cell.name),
+                &format!("/containers/{}?force=true&v=true", cell.name),
                 None,
             )
             .await;
@@ -1305,6 +1441,20 @@ impl ContainerEngine {
         if let Some(runtime) = runtime {
             host_config["Runtime"] = json!(runtime);
         }
+        // homeflare: a privileged class runs with every capability, as a
+        // Cloudflare Container does, so a CI runner starts its own Docker
+        // daemon. The engine is another user's rootless Podman, so the
+        // privileges are that user's. The daemon's storage is an anonymous
+        // volume, because overlayfs cannot stack on the container's own; it
+        // goes with the container (`v=true` on every delete).
+        let mut volumes = json!({});
+        if self.privileged {
+            host_config["Privileged"] = json!(true);
+            host_config["CapDrop"] = json!([]);
+            host_config["SecurityOpt"] = json!(["label=disable"]);
+            host_config["PidsLimit"] = json!(PRIVILEGED_PIDS_LIMIT);
+            volumes = json!({ "/var/lib/docker": {} });
+        }
         // A container under a non-default runtime gets an explicit resolver
         // through a bind-mounted resolv.conf: gVisor cannot reach Docker's
         // embedded resolver at `127.0.0.11`, and on a user bridge Docker
@@ -1335,6 +1485,7 @@ impl ContainerEngine {
             "Env": env,
             "Labels": labels,
             "HostConfig": host_config,
+            "Volumes": volumes,
         });
         if let Some(entrypoint) = params.entrypoint {
             body["Cmd"] = json!(entrypoint);
@@ -1359,7 +1510,7 @@ impl ContainerEngine {
                 .docker
                 .call(
                     "DELETE",
-                    &format!("/containers/{}?force=true", cell.name),
+                    &format!("/containers/{}?force=true&v=true", cell.name),
                     None,
                 )
                 .await;
@@ -1434,7 +1585,7 @@ impl ContainerEngine {
             .docker
             .call(
                 "DELETE",
-                &format!("/containers/{}?force=true", cell.name),
+                &format!("/containers/{}?force=true&v=true", cell.name),
                 None,
             )
             .await;
@@ -1846,7 +1997,7 @@ mod fence_rule_tests {
             .enable_all()
             .build()
             .unwrap();
-        let render = |base| rt.block_on(fence_rules(base));
+        let render = |base| rt.block_on(fence_rules(base, false));
         let plain = render(FENCE_RULES_NETNS).unwrap();
         assert!(
             !plain.contains("#ALLOW")
@@ -1881,6 +2032,10 @@ mod fence_rule_tests {
         assert!(
             rules.contains("ip daddr 192.168.50.189 tcp dport 443 ct mark set ct mark | 0x00001000 dnat ip to 192.168.50.189:8444")
         );
+        // The privileged engine's fence has none of them: they name the
+        // default engine's network.
+        let privileged = rt.block_on(fence_rules(FENCE_RULES_NETNS, true)).unwrap();
+        assert_eq!(privileged, plain);
 
         unsafe {
             std::env::set_var(

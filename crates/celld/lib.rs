@@ -326,4 +326,5 @@ pub const HOMEFLARE_FEATURES: &[&str] = &[
     "ratelimits",
     "send-email",
     "container-memory-budget",
+    "privileged-containers",
 ];

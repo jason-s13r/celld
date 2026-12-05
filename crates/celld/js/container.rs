@@ -11,7 +11,7 @@ use crate::container::{self, CellContainer, ContainerEngine, ExecParams, StartPa
 use std::time::Duration;
 
 async fn cell_for(scope: &str) -> Result<(Arc<ContainerEngine>, Arc<CellContainer>), String> {
-    let engine = container::engine()
+    let engine = container::engine_for_scope(scope)
         .await
         .map_err(|error| format!("{error:#}"))?;
     let cell = engine
@@ -38,7 +38,7 @@ pub(super) fn op_container_running(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = string_arg(scope, &args, 0);
-    let running = container::engine_if_ready()
+    let running = container::engine_if_ready_for_scope(&cell)
         .and_then(|engine| engine.cell(&cell))
         .is_some_and(|cell| cell.running());
     rv.set(v8::Boolean::new(scope, running).into());
@@ -52,7 +52,7 @@ pub(super) fn op_container_address(
 ) {
     let cell = string_arg(scope, &args, 0);
     let port = number_arg(scope, &args, 1) as u16;
-    let address = container::engine_if_ready()
+    let address = container::engine_if_ready_for_scope(&cell)
         .and_then(|engine| engine.cell(&cell))
         .ok_or_else(|| "this Durable Object has no container".to_string())
         .and_then(|cell| cell.address(port));
@@ -87,7 +87,7 @@ pub(super) fn op_container_start(
     };
     // The run opens here, on the calling thread, so the monitor() that
     // follows this call in the same turn waits for this start's exit.
-    let run = container::engine_if_ready()
+    let run = container::engine_if_ready_for_scope(&cell)
         .and_then(|engine| engine.cell(&cell))
         .map(|cell| cell.begin_run());
     let async_id = asyncrt::enqueue_io_context(async move {
@@ -122,7 +122,7 @@ pub(super) fn op_container_monitor(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let cell = string_arg(scope, &args, 0);
-    let run = container::engine_if_ready()
+    let run = container::engine_if_ready_for_scope(&cell)
         .and_then(|engine| engine.cell(&cell))
         .map_or(0, |cell| cell.current_run());
     let async_id = asyncrt::enqueue_unrefed(async move {
