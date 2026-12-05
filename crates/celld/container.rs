@@ -286,9 +286,49 @@ async fn fence_rules(base: &str) -> anyhow::Result<String> {
     } else {
         format!("  chain prerouting {{\n    type nat hook prerouting priority -110; policy accept;\n{dnat}  }}\n")
     };
-    Ok(base
+    let mut rules = base
         .replace("#ALLOW\n    ", &allow)
-        .replace("#CHAINS\n", &chains))
+        .replace("#CHAINS\n", &chains);
+    // homeflare: `CELLD_FENCE_NODE=HOST` is this node's own address on the
+    // engine's network. Podman isolates its networks from one another, so
+    // the node's connections into a container (a port it publishes, such as
+    // a sandbox's server) are dropped on the way to the bridge. They get the
+    // mark netavark accepts ahead of its isolation (as `CELLD_FENCE_DNAT`
+    // connections do); it stays with the connection, so replies pass too.
+    // The rule is in a table of this node's own, named after the host: the
+    // main table is shared by every node on the engine and each replaces it,
+    // while each node replaces only its own (its address changes when it
+    // restarts).
+    if let Some(node) = std::env::var("CELLD_FENCE_NODE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let (ip, _) = fence_endpoint(&format!("{node}:1"))
+            .await
+            .context("CELLD_FENCE_NODE")?;
+        let table: String = node
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        rules.push_str(&format!(
+            "table inet celld_node_{table}\n\
+             delete table inet celld_node_{table}\n\
+             table inet celld_node_{table} {{\n\
+             \x20 chain forward {{\n\
+             \x20   type filter hook forward priority -11; policy accept;\n\
+             \x20   ip saddr {ip} oifname {bridges} ct state new ct mark set ct mark | {FENCE_DNAT_MARK:#010x}\n\
+             \x20 }}\n\
+             }}\n"
+        ));
+    }
+    Ok(rules)
 }
 
 /// homeflare: the network namespace the fence joins instead of the host's,
@@ -1812,6 +1852,23 @@ mod fence_rule_tests {
             )
         };
         assert!(render(FENCE_RULES_NETNS).is_err());
+        // The node's own connections into the bridges get the mark, in a
+        // table of the node's own.
+        unsafe {
+            std::env::remove_var("CELLD_FENCE_ALLOW");
+            std::env::remove_var("CELLD_FENCE_DNAT");
+            std::env::set_var("CELLD_FENCE_NODE", "localhost");
+        }
+        let node = render(FENCE_RULES_NETNS).unwrap();
+        assert!(node.contains("table inet celld_node_localhost {"), "{node}");
+        assert!(
+            node.contains("delete table inet celld_node_localhost\n"),
+            "{node}"
+        );
+        assert!(node.contains(r#"ip saddr 127.0.0.1 oifname { "celld0", "celld1" } ct state new ct mark set ct mark | 0x00001000"#), "{node}");
+        unsafe { std::env::set_var("CELLD_FENCE_NODE", "bad host; flush ruleset") };
+        assert!(render(FENCE_RULES_NETNS).is_err());
+        unsafe { std::env::remove_var("CELLD_FENCE_NODE") };
         // A hostname target resolves to its IPv4 address.
         unsafe { std::env::set_var("CELLD_FENCE_ALLOW", "localhost:8444") };
         assert!(render(FENCE_RULES_NETNS)
