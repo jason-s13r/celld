@@ -87,6 +87,25 @@ pub fn instance_resources(instance_type: &str) -> Option<(f64, u64)> {
     })
 }
 
+/// homeflare: the memory this node's running containers may reserve
+/// together, summed over their instance types' caps. Containers are admitted
+/// against it rather than counting towards the node's memory pressure, which
+/// refused and evicted every cell (the Worker's own Durable Objects too)
+/// while CI held containers. `CELLD_CONTAINER_MEMORY_MB` sets it, and `0`
+/// means no budget; unset, it is the node's memory ceiling (80% of its
+/// memory, or `CELLD_MAX_RSS_MB`), where containers used to stop the node.
+/// Caps are rarely all used at once, so a machine with headroom can set it
+/// past its memory to run more containers.
+fn container_memory_budget() -> anyhow::Result<Option<u64>> {
+    Ok(
+        match crate::env_vars::optional::<u64>("CELLD_CONTAINER_MEMORY_MB")? {
+            Some(0) => None,
+            Some(megabytes) => Some(megabytes.saturating_mul(1024 * 1024)),
+            None => crate::machine::pressure_config_from_environment()?.high_bytes,
+        },
+    )
+}
+
 /// The instance type of a class that declares none, as on Cloudflare.
 const DEFAULT_INSTANCE_TYPE: &str = "dev";
 
@@ -107,14 +126,6 @@ pub fn instance_memory_bytes(instance_type: Option<&str>) -> u64 {
     instance_resources(instance_type.unwrap_or(DEFAULT_INSTANCE_TYPE))
         .map(|(_, memory)| memory)
         .unwrap_or(0)
-}
-
-/// The memory this node commits to its running containers, for the node's
-/// capacity accounting. Zero when no engine has connected. See
-/// `celld_logic::pressure::Load::container_reserved_bytes` for why the node
-/// counts the cap rather than the container's live usage.
-pub fn reserved_memory_bytes() -> u64 {
-    engine_if_ready().map_or(0, |engine| engine.reserved_memory_bytes())
 }
 
 /// This node's running containers per class, published in the node lease so
@@ -487,6 +498,9 @@ pub struct ContainerEngine {
     /// change (homeflare: a fence exception's host resolving elsewhere)
     /// installs them again.
     fenced: tokio::sync::Mutex<Option<String>>,
+    /// homeflare: what running containers may reserve together; see
+    /// `container_memory_budget`. `None`: no budget.
+    memory_budget: Option<u64>,
 }
 
 /// What the runtime told this module about the node: set once at start.
@@ -693,6 +707,7 @@ impl ContainerEngine {
             cells: Mutex::new(HashMap::new()),
             networks: tokio::sync::Mutex::new(None),
             fenced: tokio::sync::Mutex::new(None),
+            memory_budget: container_memory_budget()?,
         };
         engine.reap().await?;
         Ok(engine)
@@ -1032,10 +1047,10 @@ impl ContainerEngine {
     }
 
     /// The memory the node's running containers reserve, summed over their
-    /// instance-type caps. A cell whose container is not running reserves
-    /// nothing: a stopped container holds no memory, and an idle eviction
-    /// stops it before the sample would count it.
-    pub fn reserved_memory_bytes(&self) -> u64 {
+    /// instance-type caps: a container can grow to its cap at any moment.
+    /// A cell whose container is not running reserves nothing: a stopped
+    /// container holds no memory.
+    fn reserved_memory_bytes(&self) -> u64 {
         self.cells
             .lock()
             .unwrap()
@@ -1087,6 +1102,27 @@ impl ContainerEngine {
             here + elsewhere <= max,
             "container class {class} is at its max_instances limit of {max}: \
              {here} on this node and {elsewhere} on other nodes",
+        );
+        Ok(())
+    }
+
+    /// homeflare: refuse a start that would put the node's running
+    /// containers over their memory budget. `begin_run` already marked the
+    /// starting cell running, so the sum includes it. The refusal fails this
+    /// start only, as `max_instances` does, and says "too many containers"
+    /// so a caller that retries on capacity (Diffinery) tries again later.
+    fn enforce_memory_budget(&self) -> anyhow::Result<()> {
+        let Some(budget) = self.memory_budget else {
+            return Ok(());
+        };
+        let reserved = self.reserved_memory_bytes();
+        let mib = 1024 * 1024;
+        anyhow::ensure!(
+            reserved <= budget,
+            "too many containers: they would reserve {} MiB of this node's {} MiB \
+             of container memory (CELLD_CONTAINER_MEMORY_MB)",
+            reserved / mib,
+            budget / mib,
         );
         Ok(())
     }
@@ -1199,6 +1235,7 @@ impl ContainerEngine {
     ) -> anyhow::Result<Address> {
         self.ensure_fence().await?;
         self.enforce_instance_ceiling(cell).await?;
+        self.enforce_memory_budget()?;
         self.ensure_image(&cell.spec.image).await?;
         let (open, internal) = self.networks().await?;
         // A previous run's container may still be named: the wait task

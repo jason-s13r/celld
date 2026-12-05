@@ -2665,9 +2665,6 @@ impl Actor {
             in_use_bytes: metrics.in_use_bytes,
             cgroup_working_set_bytes: metrics.cgroup_working_set_bytes,
             cgroup_current_bytes: metrics.cgroup_current_bytes,
-            // Containers run in sibling cgroups, so the sample above
-            // omits their memory; add what they reserve on this node.
-            container_reserved_bytes: crate::container::reserved_memory_bytes(),
         };
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);

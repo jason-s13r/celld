@@ -90,16 +90,11 @@ pub struct Load {
     /// limit constrains, including charges that process RSS does not contain.
     /// `None` outside a readable Linux memory cgroup.
     pub cgroup_current_bytes: Option<u64>,
-    /// Memory the node commits to its containers, outside this process.
-    ///
-    /// A container runs in its own cgroup, a sibling of the node's, so its
-    /// memory is in neither the process RSS nor the node's cgroup charge. It
-    /// is real memory on the machine all the same, and a container can grow
-    /// to its instance-type cap at any moment, so the node counts each
-    /// running container's cap as committed. Both measurements add it: the
-    /// ordinary ceiling so the node stops taking cells before the machine
-    /// fills, and the hard cap so the absolute limit sees the whole charge.
-    pub container_reserved_bytes: u64,
+    // homeflare: no container memory. A container runs in its own cgroup, a
+    // sibling of the node's, and shedding cells gives none of it back, so
+    // counting it here refused and evicted every cell while CI ran. The
+    // container engine admits containers against their own budget instead
+    // (CELLD_CONTAINER_MEMORY_MB).
 }
 
 impl Load {
@@ -114,17 +109,13 @@ impl Load {
             .cgroup_working_set_bytes
             .unwrap_or_default()
             .saturating_sub(allocator_slack);
-        self.in_use_bytes
-            .max(cgroup_in_use)
-            .saturating_add(self.container_reserved_bytes)
+        self.in_use_bytes.max(cgroup_in_use)
     }
 
     /// The hard pressure measurement. `memory.current` is authoritative when
     /// present because the cgroup limit constrains it, not process RSS.
     pub fn hard_bytes(self) -> u64 {
-        self.cgroup_current_bytes
-            .unwrap_or(self.rss_bytes)
-            .saturating_add(self.container_reserved_bytes)
+        self.cgroup_current_bytes.unwrap_or(self.rss_bytes)
     }
 
     pub fn metric_bytes(self, metric: Metric) -> u64 {

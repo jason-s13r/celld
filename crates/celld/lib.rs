@@ -325,4 +325,5 @@ pub const HOMEFLARE_FEATURES: &[&str] = &[
     "version-metadata",
     "ratelimits",
     "send-email",
+    "container-memory-budget",
 ];
