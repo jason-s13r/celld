@@ -360,10 +360,19 @@ globalThis.Response = class Response {
   }
   clone() {
     if (this.bodyUsed) throw new TypeError("Body has already been consumed");
-    if (this._bodyBytes === null)
-      throw new TypeError("Cannot clone a streaming response before consumption");
+    // Streaming body (Homeflare patch): tee it as Request.clone() does and
+    // as workerd does, keeping one branch and giving the clone the other.
+    // `cache.put(key, response.clone())` on a fetched response is the usual
+    // case.
+    let clonedBody;
+    if (this.body === null) clonedBody = null;
+    else if (this._bodyBytes === null) {
+      const [left, right] = this.body.tee();
+      this.body = left;
+      clonedBody = right;
+    } else clonedBody = this._bodyBytes;
     const response = new Response(
-      this.body === null ? null : this._bodyBytes,
+      clonedBody,
       {
         status: this.status, statusText: this.statusText, headers: this.headers,
         webSocket: this.webSocket, __wsTarget: this._wsTarget, cf: this.cf,
