@@ -149,13 +149,16 @@ table inet celld {
   chain input {
     type filter hook input priority -10; policy accept;
     iifname { "celld0", "celld1" } ct state established,related accept
+    #ALLOW
     iifname { "celld0", "celld1" } reject
   }
   chain forward {
     type filter hook forward priority -10; policy accept;
+    #ALLOW
     iifname { "celld0", "celld1" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject
     iifname { "celld0", "celld1" } ip6 daddr { fe80::/10, fc00::/7 } reject
   }
+#CHAINS
 }
 "#;
 
@@ -178,16 +181,115 @@ table inet celld {
     type filter hook input priority -10; policy accept;
     iifname { "celld0", "celld1" } ct state established,related accept
     iifname { "celld0", "celld1" } meta l4proto { udp, tcp } th dport 53 accept
+    #ALLOW
     iifname { "celld0", "celld1" } reject
   }
   chain forward {
     type filter hook forward priority -10; policy accept;
     iifname { "celld0", "celld1" } ct state established,related accept
+    #ALLOW
     iifname { "celld0", "celld1" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } reject
     iifname { "celld0", "celld1" } ip6 daddr { fe80::/10, fc00::/7 } reject
   }
+#CHAINS
 }
 "#;
+
+/// homeflare: the connection mark a `CELLD_FENCE_DNAT` rewrite sets. Podman
+/// (netavark) isolates its networks from one another, and the redirected
+/// connection crosses from celld's bridge to the edge's network; netavark
+/// accepts connections carrying this mark ahead of its isolation rules, as
+/// it does for its own port forwarding (its "hostport" mark). The mark stays
+/// with the connection, so the replies pass too. Another engine ignores it.
+const FENCE_DNAT_MARK: u32 = 0x1000;
+
+/// homeflare: an IPv4 address and TCP port from a fence setting. The host
+/// may be a name (Homeflare's edge container, whose address can change when
+/// it restarts), resolved to IPv4 each time the rules are rendered; either
+/// way only an address and a number reach the nftables rules.
+async fn fence_endpoint(text: &str) -> anyhow::Result<(std::net::Ipv4Addr, u16)> {
+    let (host, port) = text
+        .trim()
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow!("{text:?} is not HOST:PORT"))?;
+    let port: u16 = port.parse().with_context(|| format!("{text:?}: port"))?;
+    anyhow::ensure!(port != 0, "{text:?}: port 0");
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return Ok((ip, port));
+    }
+    anyhow::ensure!(
+        !host.is_empty()
+            && host.len() <= 253
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'),
+        "{text:?}: not an IPv4 address or a hostname"
+    );
+    let ip = tokio::net::lookup_host((host, port))
+        .await
+        .with_context(|| format!("{text:?}: resolve {host}"))?
+        .find_map(|addr| match addr.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .ok_or_else(|| anyhow!("{text:?}: {host} has no IPv4 address"))?;
+    Ok((ip, port))
+}
+
+/// homeflare: exceptions to the fence, for a node that serves its own
+/// Workers on a private address (Homeflare's edge on the LAN). On Cloudflare
+/// a container reaches a Worker over the Internet; here the Worker's
+/// hostname resolves to the LAN, which the fence refuses. Homeflare runs a
+/// listener that serves Worker hostnames only and asks the fence to send the
+/// containers there:
+///
+/// - `CELLD_FENCE_DNAT=IP:PORT=IP:PORT[,...]` rewrites new TCP connections
+///   from the bridges to the first endpoint into the second (prerouting,
+///   before the engine's own port forwarding);
+/// - `CELLD_FENCE_ALLOW=IP:PORT[,...]` lets new TCP connections from the
+///   bridges reach those endpoints, ahead of the rejects.
+///
+/// Everything else stays fenced. Returns the rules to add to the table.
+async fn fence_rules(base: &str) -> anyhow::Result<String> {
+    let list = |name: &str| -> Vec<String> {
+        std::env::var(name)
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let bridges = format!("{{ \"{OPEN_BRIDGE}\", \"{INTERNAL_BRIDGE}\" }}");
+    // An accept ends only its own chain, so the exceptions go inside the
+    // fence's chains, ahead of the rejects (a reject anywhere is final).
+    let mut allow = String::new();
+    for entry in list("CELLD_FENCE_ALLOW") {
+        let (ip, port) = fence_endpoint(&entry).await.context("CELLD_FENCE_ALLOW")?;
+        allow.push_str(&format!(
+            "iifname {bridges} ip daddr {ip} tcp dport {port} accept\n    "
+        ));
+    }
+    let mut dnat = String::new();
+    for entry in list("CELLD_FENCE_DNAT") {
+        let (from, to) = entry
+            .split_once('=')
+            .ok_or_else(|| anyhow!("CELLD_FENCE_DNAT: {entry:?} is not IP:PORT=IP:PORT"))?;
+        let (from_ip, from_port) = fence_endpoint(from).await.context("CELLD_FENCE_DNAT")?;
+        let (to_ip, to_port) = fence_endpoint(to).await.context("CELLD_FENCE_DNAT")?;
+        dnat.push_str(&format!(
+            "    iifname {bridges} ip daddr {from_ip} tcp dport {from_port} ct mark set ct mark | {FENCE_DNAT_MARK:#010x} dnat ip to {to_ip}:{to_port}\n"
+        ));
+    }
+    let chains = if dnat.is_empty() {
+        String::new()
+    } else {
+        format!("  chain prerouting {{\n    type nat hook prerouting priority -110; policy accept;\n{dnat}  }}\n")
+    };
+    Ok(base
+        .replace("#ALLOW\n    ", &allow)
+        .replace("#CHAINS\n", &chains))
+}
 
 /// homeflare: the network namespace the fence joins instead of the host's,
 /// as the engine names it (`ns:<path>`): a rootless Podman's rootless-netns,
@@ -341,7 +443,10 @@ pub struct ContainerEngine {
     cells: Mutex<HashMap<String, Arc<CellContainer>>>,
     networks: tokio::sync::Mutex<Option<(String, String)>>,
     /// Whether this process has installed the fence on the node's bridges.
-    fenced: tokio::sync::Mutex<bool>,
+    /// The rules this process installed on the node's bridges, if any. A
+    /// change (homeflare: a fence exception's host resolving elsewhere)
+    /// installs them again.
+    fenced: tokio::sync::Mutex<Option<String>>,
 }
 
 /// What the runtime told this module about the node: set once at start.
@@ -547,7 +652,7 @@ impl ContainerEngine {
             images: Mutex::new(HashMap::new()),
             cells: Mutex::new(HashMap::new()),
             networks: tokio::sync::Mutex::new(None),
-            fenced: tokio::sync::Mutex::new(false),
+            fenced: tokio::sync::Mutex::new(None),
         };
         engine.reap().await?;
         Ok(engine)
@@ -724,15 +829,23 @@ impl ContainerEngine {
         Ok(names)
     }
 
-    /// Install the fence on the node's bridges, once per process. Every
-    /// container start waits on this and fails when it fails: a node that
+    /// Install the fence on the node's bridges, once per process, and again
+    /// when its rules change (homeflare: a fence exception's host resolving
+    /// to a new address). Every container start waits on this and fails
+    /// when it fails: a node that
     /// cannot fence its bridges runs no container, because an unfenced
     /// container can reach the node's internal listener and the cloud's
     /// metadata service. The rules live in the kernel and outlive this
     /// process; a restart re-applies them, which is idempotent.
     pub async fn ensure_fence(&self) -> anyhow::Result<()> {
         let mut fenced = self.fenced.lock().await;
-        if *fenced {
+        let netns = fence_netns();
+        let (rules, network_mode) = match &netns {
+            Some(path) => (FENCE_RULES_NETNS, format!("ns:{path}")),
+            None => (FENCE_RULES, "host".to_string()),
+        };
+        let rules = fence_rules(rules).await?;
+        if fenced.as_deref() == Some(rules.as_str()) {
             return Ok(());
         }
         let image = FENCE_IMAGE.read().unwrap().clone().ok_or_else(|| {
@@ -743,11 +856,6 @@ impl ContainerEngine {
         })?;
         self.ensure_image(&image).await?;
         self.networks().await?;
-        let netns = fence_netns();
-        let (rules, network_mode) = match &netns {
-            Some(path) => (FENCE_RULES_NETNS, format!("ns:{path}")),
-            None => (FENCE_RULES, "host".to_string()),
-        };
         let body = json!({
             "Image": image,
             "Env": [format!("CELLD_NFT={rules}")],
@@ -814,7 +922,7 @@ impl ContainerEngine {
             netns = netns.as_deref().unwrap_or("host"),
             "containers can reach the Internet and nothing of the node's own"
         );
-        *fenced = true;
+        *fenced = Some(rules);
         Ok(())
     }
 
@@ -1643,4 +1751,75 @@ fn container_name(node: &str, scope: &str) -> String {
     use sha2::Digest;
     let digest = sha2::Sha256::digest(format!("{node}\n{scope}").as_bytes());
     format!("celld-{:x}", digest)[..30].to_string()
+}
+
+#[cfg(test)]
+mod fence_rule_tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn exceptions_go_inside_the_fence_chains() {
+        // SAFETY: tests in this module run in one thread; nothing else reads these.
+        unsafe {
+            std::env::remove_var("CELLD_FENCE_ALLOW");
+            std::env::remove_var("CELLD_FENCE_DNAT");
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let render = |base| rt.block_on(fence_rules(base));
+        let plain = render(FENCE_RULES_NETNS).unwrap();
+        assert!(
+            !plain.contains("#ALLOW")
+                && !plain.contains("#CHAINS")
+                && !plain.contains("prerouting")
+        );
+        assert_eq!(
+            plain.matches("reject").count(),
+            FENCE_RULES_NETNS.matches("reject").count()
+        );
+        let upstream = render(FENCE_RULES).unwrap();
+        assert!(!upstream.contains('#'));
+
+        unsafe {
+            std::env::set_var("CELLD_FENCE_ALLOW", "192.168.50.189:8444");
+            std::env::set_var("CELLD_FENCE_DNAT", "192.168.50.189:443=192.168.50.189:8444");
+        }
+        let rules = render(FENCE_RULES_NETNS).unwrap();
+        let accept =
+            r#"iifname { "celld0", "celld1" } ip daddr 192.168.50.189 tcp dport 8444 accept"#;
+        assert_eq!(rules.matches(accept).count(), 2, "{rules}");
+        // Each accept comes before its chain's first reject.
+        for chain in ["chain input", "chain forward"] {
+            let body = &rules[rules.find(chain).unwrap()..];
+            let body = &body[..body.find("  }").unwrap()];
+            assert!(
+                body.find(accept).unwrap() < body.find("reject").unwrap(),
+                "{body}"
+            );
+        }
+        assert!(rules.contains("type nat hook prerouting priority -110"));
+        assert!(
+            rules.contains("ip daddr 192.168.50.189 tcp dport 443 ct mark set ct mark | 0x00001000 dnat ip to 192.168.50.189:8444")
+        );
+
+        unsafe {
+            std::env::set_var(
+                "CELLD_FENCE_ALLOW",
+                "192.168.50.189:8444; nft flush ruleset",
+            )
+        };
+        assert!(render(FENCE_RULES_NETNS).is_err());
+        // A hostname target resolves to its IPv4 address.
+        unsafe { std::env::set_var("CELLD_FENCE_ALLOW", "localhost:8444") };
+        assert!(render(FENCE_RULES_NETNS)
+            .unwrap()
+            .contains("ip daddr 127.0.0.1 tcp dport 8444 accept"));
+        unsafe {
+            std::env::remove_var("CELLD_FENCE_ALLOW");
+            std::env::remove_var("CELLD_FENCE_DNAT");
+        }
+    }
 }
