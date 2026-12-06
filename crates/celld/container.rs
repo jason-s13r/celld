@@ -840,33 +840,42 @@ impl ContainerEngine {
     }
 
     async fn reap(&self) -> anyhow::Result<()> {
-        let filters = json!({ "label": [format!("celld.node={}", self.node)] }).to_string();
-        let reply = self
-            .docker
-            .expect(
-                "GET",
-                &format!(
-                    "/containers/json?all=true&filters={}",
-                    percent_encoding::utf8_percent_encode(
-                        &filters,
-                        percent_encoding::NON_ALPHANUMERIC
-                    )
-                ),
-                None,
-                "list containers",
-            )
-            .await?;
-        let list = reply.json()?;
-        for entry in list.as_array().into_iter().flatten() {
-            if let Some(id) = entry.get("Id").and_then(Value::as_str) {
-                let _ = self
-                    .docker
-                    .call(
-                        "DELETE",
-                        &format!("/containers/{id}?force=true&v=true"),
-                        None,
-                    )
-                    .await;
+        // homeflare: also every celld container that has exited, whichever
+        // node left it. A node gets a new id each start, so the containers of
+        // one that stopped were otherwise never reaped; a running one belongs
+        // to a live node, and an exited one is never started again.
+        let filters = [
+            json!({ "label": [format!("celld.node={}", self.node)] }),
+            json!({ "label": ["celld.node"], "status": ["exited", "dead"] }),
+        ];
+        for filters in filters {
+            let reply = self
+                .docker
+                .expect(
+                    "GET",
+                    &format!(
+                        "/containers/json?all=true&filters={}",
+                        percent_encoding::utf8_percent_encode(
+                            &filters.to_string(),
+                            percent_encoding::NON_ALPHANUMERIC
+                        )
+                    ),
+                    None,
+                    "list containers",
+                )
+                .await?;
+            let list = reply.json()?;
+            for entry in list.as_array().into_iter().flatten() {
+                if let Some(id) = entry.get("Id").and_then(Value::as_str) {
+                    let _ = self
+                        .docker
+                        .call(
+                            "DELETE",
+                            &format!("/containers/{id}?force=true&v=true"),
+                            None,
+                        )
+                        .await;
+                }
             }
         }
         Ok(())
@@ -1417,6 +1426,15 @@ impl ContainerEngine {
         let docker = self.docker.clone();
         let cell_ = cell.clone();
         asyncrt::spawn(async move {
+            // homeflare: the container's id, so it is removed once it exits
+            // (below) and a later run's container, under the same name, is not.
+            let id = docker
+                .call("GET", &format!("/containers/{}/json", cell_.name), None)
+                .await
+                .ok()
+                .filter(|reply| reply.status.is_success())
+                .and_then(|reply| reply.json().ok())
+                .and_then(|json| json.get("Id").and_then(Value::as_str).map(str::to_string));
             let result = docker
                 .call("POST", &format!("/containers/{}/wait", cell_.name), None)
                 .await
@@ -1435,13 +1453,28 @@ impl ContainerEngine {
                         .ok_or_else(|| anyhow!("wait answered without a status code"))
                 })
                 .map_err(|error| format!("{error:#}"));
-            let mut state = cell_.state.lock().unwrap();
-            if state.run == run {
-                state.running = false;
-                state.address = Address::None;
+            {
+                let mut state = cell_.state.lock().unwrap();
+                if state.run == run {
+                    state.running = false;
+                    state.address = Address::None;
+                }
             }
-            drop(state);
             cell_.exit.send_replace(Some((run, result)));
+            // homeflare: an exited container is removed, with its volumes (a
+            // CI runner's Docker storage), as a Cloudflare Container is gone
+            // once it stops; the next start creates a fresh one anyway. Kept,
+            // a container whose node restarted (a new node id) was never
+            // reaped, and every finished CI job left gigabytes behind.
+            if let Some(id) = id {
+                let _ = docker
+                    .call(
+                        "DELETE",
+                        &format!("/containers/{id}?force=true&v=true"),
+                        None,
+                    )
+                    .await;
+            }
         })
         .detach();
     }
