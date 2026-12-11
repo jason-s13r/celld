@@ -195,10 +195,11 @@ pub async fn run(arguments: Vec<String>) -> anyhow::Result<()> {
     match arguments.next().as_deref() {
         Some("list") => run_list(arguments.collect()).await,
         Some("gc") => run_gc(arguments.collect()).await,
+        Some("export") => run_export(arguments.collect()).await,
         None | Some("-h") | Some("--help") | Some("help") => {
             Output::new(Format::Text).help(&help_text())
         }
-        Some(other) => bail!("unknown cell command: {other}; use celld cell list or celld cell gc"),
+        Some(other) => bail!("unknown cell command: {other}; use celld cell list, celld cell gc or celld cell export"),
     }
 }
 
@@ -524,4 +525,98 @@ async fn cell_epochs(
         base: plan.retired_below,
         bytes,
     }))
+}
+
+pub(crate) fn export_help_text() -> String {
+    format!(
+        r#"Write one Durable Object instance's SQLite database to a file.
+
+USAGE:
+  celld cell export CLASS:ID --out FILE --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]
+
+Reads the cell's newest complete replica from the fleet bucket and restores it,
+without claiming the cell or writing to the bucket, so the fleet need not run
+and a running fleet is not disturbed (a cell that is being written shows the
+replica it last made durable). The file holds the cell's own tables beside
+celld's: `_cf_KV` (storage.put/get), `_cf_ALARM`, and `_cf_METADATA`, which
+holds the name an idFromName() instance was made with. A D1 database is the
+cell `__D1Database:<id>`; `celld cell list` names them all.
+
+OPTIONS:
+{FLEET_HELP}
+  --out FILE          Where to write the database (replaced if it exists)
+  -h, --help          Show this help"#
+    )
+}
+
+async fn run_export(arguments: Vec<String>) -> anyhow::Result<()> {
+    let mut fleet = FleetFlags::default();
+    let (mut scope, mut out) = (None::<String>, None::<std::path::PathBuf>);
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        let mut value = |option: &str| {
+            arguments
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("{option} requires a value"))
+        };
+        match argument.as_str() {
+            "-h" | "--help" => return Output::new(Format::Text).help(&export_help_text()),
+            "--out" => out = Some(value("--out")?.into()),
+            other => {
+                if fleet.consume(other, &mut value)? {
+                    continue;
+                }
+                if other.starts_with('-') {
+                    bail!("unknown cell export option: {other}; run `celld cell export --help` for usage");
+                }
+                if let Some(existing) = scope.as_deref() {
+                    bail!("celld cell export takes one cell, and already has {existing:?}");
+                }
+                scope = Some(other.to_string());
+            }
+        }
+    }
+    let Some(scope) = scope else {
+        bail!("celld cell export needs a cell (CLASS:ID, as `celld cell list` prints it)");
+    };
+    if !scope.contains(':') || !celld_logic::cell::valid_cell_scope(&scope) {
+        bail!("a cell is CLASS:ID, as `celld cell list` prints it, not {scope:?}");
+    }
+    let Some(out) = out else {
+        bail!("celld cell export needs --out FILE");
+    };
+    let storage = fleet.resolve("celld cell export")?;
+    let store = storage.open().await?;
+    let client_for = |epoch: u64| {
+        celld_ltx::ObjectStoreClient::with_store(
+            celld_ltx::client::object_store::ObjectStoreConfig {
+                bucket: store.name.clone(),
+                path: format!("{}cells/{scope}/ltx/e{epoch}", store.prefix),
+                ..Default::default()
+            },
+            store.store.clone(),
+        )
+    };
+    let Some(scan) =
+        crate::ltx_repl::scan_epochs(store.store.as_ref(), &store.prefix, &scope, 0, client_for)
+            .await
+            .with_context(|| format!("scan the epochs of {scope}"))?
+    else {
+        bail!("{scope} has no complete replica in the bucket");
+    };
+    let clients = scan.chain.iter().map(|e| (*e, client_for(*e))).collect();
+    let chain = celld_ltx::client::epochs::EpochChain::build(clients)
+        .await
+        .with_context(|| format!("build the restore chain of {scope}"))?;
+    let stats = celld_ltx::replica::restore(&chain, &out, celld_ltx::TXID(0))
+        .await
+        .with_context(|| format!("restore {scope}"))?;
+    note!(
+        "wrote {} ({} LTX files, {} bytes read, epochs {:?})",
+        out.display(),
+        stats.objects,
+        stats.bytes,
+        scan.chain
+    );
+    Ok(())
 }
